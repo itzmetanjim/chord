@@ -1,0 +1,147 @@
+# LEGEND:
+#   C-       : Control
+#   M-       : Alt / Meta
+#   S-       : Shift
+#   Arrows   : Up, Down, Left, Right
+#   Word: vim definition
+#   Paragraph: seperated by empty line or space-only line
+Protocol : Requires Kitty Keyboard Protocol 
+# 1. SYSTEM & META
+C-q                 : Quit Application
+C-s                 : Save File
+C-S-s               : Save As (Prompt with file browser)
+C-o                 : Open File (Prompt with file browser)
+C-M-i               : Enter Count Mode (Type digits after this, e.g. "10")
+C-Space             : Cancel / Clear Selection / Clear Multi cursor 
+C-l                 : Redraw Screen (Force UI refresh)
+M-m                 : Command Palette / Menu
+M-0 .. M-9          : Quick Count (e.g., M-1 M-2 = Count 12)
+F1                  : Help (Show shortcuts in status bar)
+
+# 2. HISTORY & CLIPBOARD
+C-z                 : Undo (Traps SIGTSTP)
+C-y                 : Redo
+C-S-z               : Redo (Alternative)
+C-c                 : Copy Selection (Traps SIGINT if selection exists)
+C-x                 : Cut Selection
+C-v                 : Paste Clipboard
+
+# 3. BASIC NAVIGATION (Standard CUA)
+Right               : Move Right 1 Char
+Left                : Move Left 1 Char
+Up                  : Move Up 1 Line
+Down                : Move Down 1 Line
+
+C-Right             : Move Right 1 Word
+C-Left              : Move Left 1 Word
+C-Up                : Move Up 1 Paragraph (Jump to prev empty line)
+C-Down              : Move Down 1 Paragraph (Jump to next empty line)
+
+Home                : Go to Line Start (Smart: Text start, then column 0)
+End                 : Go to Line End
+C-Home              : Go to File Start
+C-End               : Go to File End
+PageUp              : Scroll Page Up
+PageDown            : Scroll Page Down
+
+# 4. BASIC SELECTION (Standard CUA + Rule 2: Shift selects)
+S-Right             : Select Right 1 Char
+S-Left              : Select Left 1 Char
+S-Up                : Select Up 1 Line
+S-Down              : Select Down 1 Line
+
+S-C-Right           : Select Right 1 Word
+S-C-Left            : Select Left 1 Word
+S-C-Up              : Select Up 1 Paragraph
+S-C-Down            : Select Down 1 Paragraph
+
+S-Home              : Select to Line Start
+S-End               : Select to Line End
+S-C-Home            : Select to File Start
+S-C-End             : Select to File End
+
+C-a                 : Select All
+
+# 5. POWER MOTIONS (Find & Leap)
+#    Rule: Ctrl reverses direction. Shift selects.
+M-f                 : Find Char Forward (Input char -> Jump to next)
+M-S-f               : Select to Char Forward (Input char -> Extend selection)
+
+M-C-f               : Find Char Backward (Input char -> Jump to prev)
+M-S-C-f             : Select to Char Backward (Input char -> Extend selection)
+
+M-j                 : Leap / Jump (Show hints -> Jump anywhere)
+M-S-j               : Leap Select (Show hints -> Select from cursor to target)
+
+# 6. TEXT OBJECT SELECTION
+#    Rule: Base = Inner. Shift = Around (Outer).
+M-w                 : Select Word (Inner: Just the letters)
+M-S-w               : Select Word (Around: Word + trailing whitespace)
+
+M-t                 : Select Tag (Inner: Inside "" or <div>...</div>)
+M-S-t               : Select Tag (Around: Including "" or <tag>...</tag>)
+
+M-y                 : Select Indent Block (Inner: The indented content)
+M-S-y               : Select Indent Block (Around: Content + Parent line)
+
+M-l                 : Select Line (Inner: Text content only)
+M-S-l               : Select Line (Around: Text content + Newline char)
+
+# 7. ADVANCED SELECTION (Block & Multi-Cursor)
+#    Rule: Ctrl snaps to Word boundaries.
+M-Right             : Block Select Right (Column Mode)
+M-Left              : Block Select Left (Column Mode)
+M-Up                : Block Select Up (Column Mode)
+M-Down              : Block Select Down (Column Mode)
+
+M-C-Right           : Block Select Word Right (Snaps to next word end)
+M-C-Left            : Block Select Word Left (Snaps to prev word start)
+M-C-Up              : Block Select Word/paragraph Up (Extends block by word bounds)
+M-C-Down            : Block Select Word/paragraph Down (Extends block by word bounds)
+While in block select, other motions also should work.
+Example: To delete all these block select shortcuts, go to the M-Right line, press `M-C-Down C-Down (or M-C-Down again) Shift-End Backspace`
+
+M-S-Up              : Add Cursor Up (Same Column)
+M-S-Down            : Add Cursor Down (Same Column)
+M-S-C-Up            : Add Cursor Up (Snaps to Word Start on prev line)
+M-S-C-Down          : Add Cursor Down (Snaps to Word Start on next line)
+
+C-d                 : Select Next Occurrence (Add cursor at next match)
+C-u                 : Undo Last Cursor (Remove most recently added)
+
+# 8. EDITING & TRANSFORMATION
+Backspace           : Delete Char Backward
+Del                 : Delete Char Forward
+C-Backspace         : Delete Word Backward (Standard)
+C-h                 : Delete Word Backward (terminals send ^H for C-Backspace)
+C-Del               : Delete Word Forward (Standard)
+
+M-Backspace         : Delete Entire Word Object (Deletes whole word under cursor)
+M-s                 : Surround Selection (Input char -> Wrap selection) with xml tag or brackets or anything else
+Example: do `M-w M-s <strong> Enter` to wrap in strong tags (with correct closing). `( [ { <` etc automatically gets the correct closings as well. 
+
+M-o                 : Force Indent Line/Selection
+M-S-o               : Force Dedent Line/Selection
+
+Tab                 : Insert Tab / Indent (Behavior depends on context)
+S-Tab               : Dedent
+
+Enter               : Insert Newline (Auto-indent)
+S-Enter             : Insert Newline (No auto-indent) or Find Prev (in Search)
+
+M-dot               : Repeat prev command
+M-shift-dot         : Repeat prev
+
+# 9. SEARCH UI
+C-f                 : Open Find Bar
+C-r                 : Open Replace Bar
+Enter in find       : Run next search (dialog stays open)
+Buttons             : [ Prev] / [ Next] navigate; [Cancel] restores original cursor; [Exit] keeps current cursor
+Replace dialog      : Adds [ Replace] and [ All] plus the same Cancel/Exit controls
+Highlights          : All matches are highlighted while Find/Replace is open; only the active match is selected
+Esc in find/replace : Same as pressing Cancel (restore starting cursor)
+M-z                 : Repeat find
+
+# 10 others
+M-m f               : File explorer toggle
+C-`                 : Terminal toggle
