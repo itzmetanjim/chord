@@ -11,12 +11,12 @@ C-q                 : Quit Application
 C-s                 : Save File
 C-S-s               : Save As (Prompt with file browser)
 C-o                 : Open File (Prompt with file browser)
-C-M-i               : Enter Count Mode (Type digits after this, e.g. "10")
+C-h                 : Help (Show shortcuts in status bar)
 C-Space             : Cancel / Clear Selection / Clear Multi cursor 
 C-l                 : Redraw Screen (Force UI refresh)
 M-m                 : Command Palette / Menu
+F2                  : Enter Count Mode (Type digits after this, e.g. "10")
 M-0 .. M-9          : Quick Count (e.g., M-1 M-2 = Count 12)
-F1                  : Help (Show shortcuts in status bar)
 
 # 2. HISTORY & CLIPBOARD
 C-z                 : Undo (Traps SIGTSTP)
@@ -113,7 +113,6 @@ C-u                 : Undo Last Cursor (Remove most recently added)
 Backspace           : Delete Char Backward
 Del                 : Delete Char Forward
 C-Backspace         : Delete Word Backward (Standard)
-C-h                 : Delete Word Backward (terminals send ^H for C-Backspace)
 C-Del               : Delete Word Forward (Standard)
 
 M-Backspace         : Delete Entire Word Object (Deletes whole word under cursor)
@@ -134,12 +133,9 @@ M-shift-dot         : Repeat prev
 
 # 9. SEARCH UI
 C-f                 : Open Find Bar
-C-r                 : Open Replace Bar
-Enter in find       : Run next search (dialog stays open)
-Buttons             : [ Prev] / [ Next] navigate; [Cancel] restores original cursor; [Exit] keeps current cursor
-Replace dialog      : Adds [ Replace] and [ All] plus the same Cancel/Exit controls
-Highlights          : All matches are highlighted while Find/Replace is open; only the active match is selected
-Esc in find/replace : Same as pressing Cancel (restore starting cursor)
+C-h                 : Open Replace Bar
+Enter in find       : Go to the editor
+Esc in find         : [IMPORTANT] Cancel find, go back to where you started
 M-z                 : Repeat find
 
 # 10 others

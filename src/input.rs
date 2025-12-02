@@ -13,13 +13,13 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => Some(Action::OpenReplace),
         KeyCode::Char('h') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Delete(Motion::Word, Direction::Backward)),
         KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => Some(Action::OpenFind),
+        KeyCode::F(2) => Some(Action::EnterCountMode),
         KeyCode::F(1) => Some(Action::Help),
         KeyCode::Char(' ') if key.modifiers == KeyModifiers::CONTROL => Some(Action::ClearSelection),
         KeyCode::Esc => Some(Action::ClearSelection),
         KeyCode::Char('l') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Redraw),
         KeyCode::Char('m') if key.modifiers == KeyModifiers::ALT => Some(Action::CommandPalette),
-        KeyCode::Char('i') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT) => Some(Action::EnterCountMode),
-        KeyCode::Char(c) if key.modifiers == KeyModifiers::ALT && c.is_digit(10) => Some(Action::Debug(format!("QuickCount {}", c))),
+        KeyCode::Char(c) if key.modifiers == KeyModifiers::ALT && c.is_ascii_digit() => Some(Action::Debug(format!("QuickCount {}", c))),
 
         // 2. HISTORY & CLIPBOARD
         KeyCode::Char('z') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Undo),
@@ -135,7 +135,7 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Backspace => match key.modifiers {
             KeyModifiers::NONE => Some(Action::Delete(Motion::Char, Direction::Backward)),
             KeyModifiers::CONTROL => Some(Action::Delete(Motion::Word, Direction::Backward)),
-            KeyModifiers::ALT => Some(Action::DeleteTextObject(TextObject::Word)), // M-Backspace -> M-w Backspace
+            KeyModifiers::ALT => Some(Action::DeleteTextObject(TextObject::Word, SelectionScope::Inner)), // M-Backspace -> M-w Backspace
             _ => None,
         },
         KeyCode::Delete => match key.modifiers {
@@ -189,76 +189,73 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             let inner_x = x + 1;
             let inner_y = y + 1;
             
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let mx = mouse.column;
-                    let my = mouse.row;
-                    
-                    // Row 1: Find Input (y+1)
-                    if my == inner_y {
-                        // Input: x+1 .. x+37 (Widen click area)
-                        if mx >= inner_x && mx < inner_x + 36 {
-                            // Switch to FindForReplace
-                            if *prompt_type != PromptType::FindForReplace {
-                                state.handle_action(Action::Debug("OpenFindInReplacePrompt".to_string()));
-                            }
-                        }
-                        // Regex: x+37 .. x+40
-                        if mx >= inner_x + 36 && mx < inner_x + 39 {
-                            state.find_regex = !state.find_regex;
-                            state.on_find_settings_changed();
-                            state.handle_action(Action::RepeatFind); // Trigger search
-                        }
-                        // Case: x+40 .. x+43
-                        if mx >= inner_x + 39 && mx < inner_x + 42 {
-                            state.find_case_sensitive = !state.find_case_sensitive;
-                            state.on_find_settings_changed();
-                            state.handle_action(Action::RepeatFind); // Trigger search
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                let mx = mouse.column;
+                let my = mouse.row;
+                
+                // Row 1: Find Input (y+1)
+                if my == inner_y {
+                    // Input: x+1 .. x+37 (Widen click area)
+                    if mx >= inner_x && mx < inner_x + 36 {
+                        // Switch to FindForReplace
+                        if *prompt_type != PromptType::FindForReplace {
+                            state.handle_action(Action::Debug("OpenFindInReplacePrompt".to_string()));
                         }
                     }
-                    
-                    // Row 2: Replace Input (y+3)
-                    if my == inner_y + 2 {
-                        // Input: x+1 .. x+48 (Widen click area)
-                        if mx >= inner_x && mx < inner_x + 48 {
-                            // Switch to Replace
-                            if *prompt_type != PromptType::Replace {
-                                state.handle_action(Action::Debug("OpenReplacePrompt".to_string()));
-                            }
-                        }
+                    // Regex: x+37 .. x+40
+                    if mx >= inner_x + 36 && mx < inner_x + 39 {
+                        state.find_regex = !state.find_regex;
+                        state.on_find_settings_changed();
+                        state.handle_action(Action::RepeatFind); // Trigger search
                     }
-                    
-                    // Row 3: Search/Replace Buttons (y+5)
-                    if my == inner_y + 4 {
-                        // Prev: x+1 .. x+11
-                        if mx >= inner_x && mx < inner_x + 10 {
-                            state.handle_action(Action::RepeatFindReverse);
-                        }
-                        // Next: x+12 .. x+22
-                        if mx >= inner_x + 11 && mx < inner_x + 21 {
-                            state.handle_action(Action::RepeatFind);
-                        }
-                        // Replace: x+23 .. x+36
-                        if mx >= inner_x + 22 && mx < inner_x + 35 {
-                            state.handle_action(Action::Debug("ReplaceCurrent".to_string()));
-                        }
-                        // All: x+37 .. x+46
-                        if mx >= inner_x + 36 && mx < inner_x + 45 {
-                            state.handle_action(Action::Debug("ReplaceAll".to_string()));
-                        }
+                    // Case: x+40 .. x+43
+                    if mx >= inner_x + 39 && mx < inner_x + 42 {
+                        state.find_case_sensitive = !state.find_case_sensitive;
+                        state.on_find_settings_changed();
+                        state.handle_action(Action::RepeatFind); // Trigger search
                     }
-
-                    // Row 4: Cancel / Exit (y+7)
-                    if my == inner_y + 6 {
-                        if mx >= inner_x && mx < inner_x + 12 {
-                            state.handle_action(Action::PromptCancel);
-                        }
-                        if mx >= inner_x + 13 && mx < inner_x + 25 {
-                            state.handle_action(Action::PromptExit);
+                }
+                
+                // Row 2: Replace Input (y+3)
+                if my == inner_y + 2 {
+                    // Input: x+1 .. x+48 (Widen click area)
+                    if mx >= inner_x && mx < inner_x + 48 {
+                        // Switch to Replace
+                        if *prompt_type != PromptType::Replace {
+                            state.handle_action(Action::Debug("OpenReplacePrompt".to_string()));
                         }
                     }
                 }
-                _ => {}
+                
+                // Row 3: Search/Replace Buttons (y+5)
+                if my == inner_y + 4 {
+                    // Prev: x+1 .. x+11
+                    if mx >= inner_x && mx < inner_x + 10 {
+                        state.handle_action(Action::RepeatFindReverse);
+                    }
+                    // Next: x+12 .. x+22
+                    if mx >= inner_x + 11 && mx < inner_x + 21 {
+                        state.handle_action(Action::RepeatFind);
+                    }
+                    // Replace: x+23 .. x+36
+                    if mx >= inner_x + 22 && mx < inner_x + 35 {
+                        state.handle_action(Action::Debug("ReplaceCurrent".to_string()));
+                    }
+                    // All: x+37 .. x+46
+                    if mx >= inner_x + 36 && mx < inner_x + 45 {
+                        state.handle_action(Action::Debug("ReplaceAll".to_string()));
+                    }
+                }
+
+                // Row 4: Cancel / Exit (y+7)
+                if my == inner_y + 6 {
+                    if mx >= inner_x && mx < inner_x + 12 {
+                        state.handle_action(Action::PromptCancel);
+                    }
+                    if mx >= inner_x + 13 && mx < inner_x + 25 {
+                        state.handle_action(Action::PromptExit);
+                    }
+                }
             }
             return;
         }
@@ -271,48 +268,45 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             let inner_x = x + 1;
             let inner_y = y + 1;
             
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let mx = mouse.column;
-                    let my = mouse.row;
-                    
-                    if my == inner_y {
-                        if mx >= inner_x + 36 && mx < inner_x + 39 {
-                            state.find_regex = !state.find_regex;
-                            state.on_find_settings_changed();
-                            state.handle_action(Action::RepeatFind);
-                        }
-                        if mx >= inner_x + 39 && mx < inner_x + 42 {
-                            state.find_case_sensitive = !state.find_case_sensitive;
-                            state.on_find_settings_changed();
-                            state.handle_action(Action::RepeatFind);
-                        }
-                        if mx >= inner_x + 42 && mx < inner_x + 45 {
-                            state.handle_action(Action::Debug("OpenFindInReplacePrompt".to_string()));
-                        }
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                let mx = mouse.column;
+                let my = mouse.row;
+                
+                if my == inner_y {
+                    if mx >= inner_x + 36 && mx < inner_x + 39 {
+                        state.find_regex = !state.find_regex;
+                        state.on_find_settings_changed();
+                        state.handle_action(Action::RepeatFind);
                     }
-
-                    // Row 2: Prev / Next buttons
-                    if my == inner_y + 2 {
-                        if mx >= inner_x && mx < inner_x + 12 {
-                            state.handle_action(Action::RepeatFindReverse);
-                        }
-                        if mx >= inner_x + 13 && mx < inner_x + 25 {
-                            state.handle_action(Action::RepeatFind);
-                        }
+                    if mx >= inner_x + 39 && mx < inner_x + 42 {
+                        state.find_case_sensitive = !state.find_case_sensitive;
+                        state.on_find_settings_changed();
+                        state.handle_action(Action::RepeatFind);
                     }
-
-                    // Row 3: Cancel / Exit
-                    if my == inner_y + 4 {
-                        if mx >= inner_x && mx < inner_x + 12 {
-                            state.handle_action(Action::PromptCancel);
-                        }
-                        if mx >= inner_x + 13 && mx < inner_x + 25 {
-                            state.handle_action(Action::PromptExit);
-                        }
+                    if mx >= inner_x + 42 && mx < inner_x + 45 {
+                        state.handle_action(Action::Debug("OpenFindInReplacePrompt".to_string()));
                     }
                 }
-                _ => {}
+
+                // Row 2: Prev / Next buttons
+                if my == inner_y + 2 {
+                    if mx >= inner_x && mx < inner_x + 12 {
+                        state.handle_action(Action::RepeatFindReverse);
+                    }
+                    if mx >= inner_x + 13 && mx < inner_x + 25 {
+                        state.handle_action(Action::RepeatFind);
+                    }
+                }
+
+                // Row 3: Cancel / Exit
+                if my == inner_y + 4 {
+                    if mx >= inner_x && mx < inner_x + 12 {
+                        state.handle_action(Action::PromptCancel);
+                    }
+                    if mx >= inner_x + 13 && mx < inner_x + 25 {
+                        state.handle_action(Action::PromptExit);
+                    }
+                }
             }
             return;
         }
@@ -461,25 +455,35 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
         return;
     }
 
+    let (content_width, line_num_width) = editor_metrics(state, area);
+    state.clamp_scroll_position(content_width);
+
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            // Click to position cursor
-            let clicked_line = (mouse.row as usize + state.scroll_line).min(state.buffer.len_lines().saturating_sub(1));
-            let clicked_col = mouse.column as usize;
-            
-            let byte_idx = state.coord_to_byte(clicked_col, clicked_line);
-            
-            // Reset to single cursor
+            let (line_idx, wrap_idx) = state.advance_visual_position(
+                state.scroll_line,
+                state.scroll_wrap,
+                mouse.row as usize,
+                content_width,
+            );
+            let gutter = (line_num_width as u16 + 1).min(area.width);
+            let text_col = mouse.column.saturating_sub(gutter) as usize;
+            let byte_idx = state.byte_for_visual_col(line_idx, wrap_idx, text_col, content_width);
+
             state.cursors = vec![crate::state::Cursor::new(byte_idx)];
             state.main_cursor_idx = 0;
         }
         MouseEventKind::Drag(MouseButton::Left) => {
-            // Calculate position first
-            let clicked_line = (mouse.row as usize + state.scroll_line).min(state.buffer.len_lines().saturating_sub(1));
-            let clicked_col = mouse.column as usize;
-            let byte_idx = state.coord_to_byte(clicked_col, clicked_line);
+            let (line_idx, wrap_idx) = state.advance_visual_position(
+                state.scroll_line,
+                state.scroll_wrap,
+                mouse.row as usize,
+                content_width,
+            );
+            let gutter = (line_num_width as u16 + 1).min(area.width);
+            let text_col = mouse.column.saturating_sub(gutter) as usize;
+            let byte_idx = state.byte_for_visual_col(line_idx, wrap_idx, text_col, content_width);
 
-            // Start/extend selection
             let cursor = &mut state.cursors[state.main_cursor_idx];
             if cursor.anchor.is_none() {
                 cursor.anchor = Some(cursor.head);
@@ -487,34 +491,39 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             cursor.head = byte_idx;
         }
         MouseEventKind::ScrollDown => {
-            let lines_to_scroll = 3;
-            let max_scroll = state.buffer.len_lines().saturating_sub(1);
-            state.scroll_line = (state.scroll_line + lines_to_scroll).min(max_scroll);
-            
-            let _visible_lines = area.height.saturating_sub(1) as usize;
-            let cursor = &mut state.cursors[state.main_cursor_idx];
-            if cursor.head < state.buffer.len_bytes() {
-                let cursor_line = state.buffer.byte_to_line(cursor.head);
-                if cursor_line < state.scroll_line {
-                    let new_cursor_line = state.scroll_line;
-                    cursor.head = state.buffer.line_to_byte(new_cursor_line);
-                }
-            }
+            let rows_to_scroll = 3;
+            let (new_line, new_wrap) = state.advance_visual_position(
+                state.scroll_line,
+                state.scroll_wrap,
+                rows_to_scroll,
+                content_width,
+            );
+            state.scroll_line = new_line;
+            state.scroll_wrap = new_wrap;
         }
         MouseEventKind::ScrollUp => {
-            let lines_to_scroll = 3;
-            state.scroll_line = state.scroll_line.saturating_sub(lines_to_scroll);
-            
-            let visible_lines = area.height.saturating_sub(1) as usize;
-            let cursor = &mut state.cursors[state.main_cursor_idx];
-            if cursor.head < state.buffer.len_bytes() {
-                let cursor_line = state.buffer.byte_to_line(cursor.head);
-                if cursor_line >= state.scroll_line + visible_lines {
-                    let new_cursor_line = state.scroll_line + visible_lines - 1;
-                    cursor.head = state.buffer.line_to_byte(new_cursor_line);
-                }
-            }
+            let rows_to_scroll = 3;
+            let (new_line, new_wrap) = state.retreat_visual_position(
+                state.scroll_line,
+                state.scroll_wrap,
+                rows_to_scroll,
+                content_width,
+            );
+            state.scroll_line = new_line;
+            state.scroll_wrap = new_wrap;
         }
         _ => {}
     }
+}
+
+fn editor_metrics(state: &EditorState, area: Rect) -> (usize, usize) {
+    let total_lines = state.buffer.len_lines().max(1);
+    let line_num_width = total_lines.to_string().len() + 1;
+    let mut content_width = area
+        .width
+        .saturating_sub(line_num_width as u16 + 1) as usize;
+    if content_width == 0 {
+        content_width = 1;
+    }
+    (content_width, line_num_width)
 }

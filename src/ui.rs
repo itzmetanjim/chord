@@ -5,9 +5,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, List, ListItem, Clear, ListState},
 };
-use crate::state::{EditorState, EditorMode, PromptType};
+use crate::state::{EditorState, EditorMode, PromptType, TAB_WIDTH};
 use crate::icons;
-use crate::theme::DARK_THEME;
+use crate::theme::{DARK_THEME, Theme};
+use crate::highlight;
 use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, state: &mut EditorState) {
@@ -44,6 +45,7 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &str, cursor_idx: usize, options: &[String], selected_option: usize, scroll_offset: usize, state: &EditorState) {
     let title = match prompt_type {
         PromptType::SaveAs => "Save As",
@@ -259,7 +261,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
 
     // Input Box
     let input_title = match prompt_type {
-        PromptType::Command => "Filter Commands",
+        PromptType::Command => "Command Palette",
         PromptType::Find => "Find",
         PromptType::Replace => "Replace",
         _ => "Search / Path",
@@ -317,7 +319,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
         })
         .collect();
 
-    let list_title = if *prompt_type == PromptType::Command { "Actions" } else { "Files" };
+    let list_title = if *prompt_type == PromptType::Command { "Commands" } else { "Files" };
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(list_title).style(Style::default().bg(Color::Rgb(30, 30, 30))))
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
@@ -334,78 +336,120 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
     let theme = &DARK_THEME;
     let show_cursor = matches!(state.mode, EditorMode::Normal);
 
-    let visible_lines = area.height as usize;
     let highlight_matches = state.should_highlight_matches();
-    let mut match_ranges = Vec::new();
+    let total_lines = state.buffer.len_lines().max(1);
+    let line_num_width = total_lines.to_string().len() + 1;
+    let mut content_width = area
+        .width
+        .saturating_sub(line_num_width as u16 + 1) as usize;
+    if content_width == 0 {
+        content_width = 1;
+    }
+    let visible_rows = area.height as usize;
+
+    state.clamp_scroll_position(content_width);
+
     let main_cursor_idx = state.main_cursor_idx;
     let main_cursor_head = state.cursors[main_cursor_idx].head;
-    let (_, cursor_line) = state.byte_to_coord(main_cursor_head);
-    
-    // Adjust scroll to keep cursor in view
-    if cursor_line < state.scroll_line {
+    let cursor_line = state.buffer.byte_to_line(main_cursor_head);
+    let cursor_wrap = state.wrap_index_for_byte(cursor_line, main_cursor_head, content_width);
+
+    if cursor_line < state.scroll_line
+        || (cursor_line == state.scroll_line && cursor_wrap < state.scroll_wrap)
+    {
         state.scroll_line = cursor_line;
-    }
-    if cursor_line >= state.scroll_line + visible_lines {
-        state.scroll_line = cursor_line.saturating_sub(visible_lines - 1);
-    }
-    
-    // Render visible lines
-    let total_lines = state.buffer.len_lines();
-    let start_line = state.scroll_line;
-    let end_line = (start_line + visible_lines).min(total_lines);
-    
-    let line_num_width = total_lines.to_string().len() + 1;
-    
-    for (screen_row, line_idx) in (start_line..end_line).enumerate() {
-        let line_start_byte = state.buffer.line_to_byte(line_idx);
-        let line_end_byte = if line_idx + 1 < total_lines {
-            state.buffer.line_to_byte(line_idx + 1)
-        } else {
-            state.buffer.len_bytes()
-        };
-        if highlight_matches {
-            state.fill_line_match_ranges(line_start_byte, line_end_byte, &mut match_ranges);
-        } else {
-            match_ranges.clear();
+        state.scroll_wrap = cursor_wrap;
+    } else {
+        let (bottom_line, bottom_wrap) = state.advance_visual_position(
+            state.scroll_line,
+            state.scroll_wrap,
+            visible_rows.saturating_sub(1),
+            content_width,
+        );
+        if cursor_line > bottom_line
+            || (cursor_line == bottom_line && cursor_wrap > bottom_wrap)
+        {
+            let (new_line, new_wrap) = state.retreat_visual_position(
+                cursor_line,
+                cursor_wrap,
+                visible_rows.saturating_sub(1),
+                content_width,
+            );
+            state.scroll_line = new_line;
+            state.scroll_wrap = new_wrap;
         }
-        let line = state.buffer.line(line_idx);
-        
-        // Calculate selection ranges for this line
-        let mut selected_ranges = Vec::new();
+    }
+
+    let segments = collect_visible_segments(state, content_width, visible_rows, total_lines);
+    let visible_ranges: Vec<_> = segments
+        .iter()
+        .filter(|seg| seg.start_byte < seg.end_byte)
+        .map(|seg| seg.start_byte..seg.end_byte)
+        .collect();
+    let highlight_spans: Vec<crate::highlight::HighlightSpan> =
+        state
+            .highlight
+            .highlight_ranges(&state.buffer, &visible_ranges)
+            .unwrap_or_default();
+    let mut highlight_cursor_idx = 0usize;
+    let mut match_ranges = Vec::new();
+    let mut selected_ranges = Vec::new();
+    let mut current_match_line: Option<usize> = None;
+    let mut line_start_byte = 0;
+
+    for (screen_row, segment) in segments.iter().enumerate() {
+        if Some(segment.line_idx) != current_match_line {
+            current_match_line = Some(segment.line_idx);
+            line_start_byte = state.buffer.line_to_byte(segment.line_idx);
+            let line_end_byte = if segment.line_idx + 1 < total_lines {
+                state.buffer.line_to_byte(segment.line_idx + 1)
+            } else {
+                state.buffer.len_bytes()
+            };
+            if highlight_matches {
+                state.fill_line_match_ranges(line_start_byte, line_end_byte, &mut match_ranges);
+            } else {
+                match_ranges.clear();
+            }
+        }
+
+        selected_ranges.clear();
         for cursor in &state.cursors {
             if let Some(anchor) = cursor.anchor {
                 let start = anchor.min(cursor.head);
                 let end = anchor.max(cursor.head);
-                
-                // Intersect with line
-                let sel_start = start.max(line_start_byte);
-                let sel_end = end.min(line_end_byte);
-                
+                let sel_start = start.max(segment.start_byte);
+                let sel_end = end.min(segment.end_byte);
                 if sel_start < sel_end {
                     selected_ranges.push((sel_start, sel_end));
                 }
             }
         }
-        
+
         let mut spans = Vec::new();
-        
-        // Line Number
-        let line_num_style = if line_idx == cursor_line {
+        let line_num_style = if segment.line_idx == cursor_line {
             Style::default().fg(theme.line_number_active_fg)
         } else {
             Style::default().fg(theme.line_number_fg)
         };
-        spans.push(Span::styled(format!("{:>width$} ", line_idx + 1, width = line_num_width), line_num_style));
-        
-        let mut current_byte_idx = line_start_byte;
+        let line_label = if segment.wrap_idx == 0 {
+            format!("{:>width$} ", segment.line_idx + 1, width = line_num_width)
+        } else {
+            format!("{:>width$} ", "", width = line_num_width)
+        };
+        spans.push(Span::styled(line_label, line_num_style));
+
+        let mut current_byte_idx = segment.start_byte;
         let mut current_span_text = String::new();
         let mut current_style = Style::default().fg(theme.fg);
-        
-        for c in line.chars() {
+        let wrap_rel_start = segment.start_byte - line_start_byte;
+        let wrap_rel_end = segment.end_byte - line_start_byte;
+        let line_slice = state.buffer.line(segment.line_idx);
+
+        for c in line_slice.byte_slice(wrap_rel_start..wrap_rel_end).chars() {
             let char_len = c.len_utf8();
             let char_end = current_byte_idx + char_len;
-            
-            // Check selection
+
             let mut is_selected = false;
             for (start, end) in &selected_ranges {
                 if current_byte_idx < *end && char_end > *start {
@@ -423,8 +467,7 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
                     }
                 }
             }
-            
-            // Check cursor (secondary)
+
             let mut is_secondary_cursor = false;
             if show_cursor {
                 for (i, cursor) in state.cursors.iter().enumerate() {
@@ -434,38 +477,50 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
                     }
                 }
             }
-            
-            let mut style = if is_selected {
-                Style::default().bg(theme.selection_bg).fg(theme.selection_fg)
+
+            let syntax_style = if let Some(id) = active_highlight_span(
+                &highlight_spans,
+                &mut highlight_cursor_idx,
+                current_byte_idx,
+            ) {
+                style_for_highlight(highlight::highlight_name(id), theme)
             } else {
                 Style::default().fg(theme.fg)
             };
-            
+
+            let mut style = if is_selected {
+                Style::default().bg(theme.selection_bg).fg(theme.selection_fg)
+            } else {
+                syntax_style
+            };
+
             if is_secondary_cursor {
-                // Block cursor style for secondary cursors
-                style = Style::default().bg(theme.cursor_fg).fg(theme.bg); 
+                style = Style::default().bg(theme.cursor_fg).fg(theme.bg);
             } else if is_match {
-                style = Style::default().bg(theme.find_highlight_bg).fg(theme.find_highlight_fg);
+                style = Style::default()
+                    .bg(theme.find_highlight_bg)
+                    .fg(theme.find_highlight_fg);
             }
-            
-            // Handle Tab
+
             if c == '\t' {
                 if !current_span_text.is_empty() {
                     spans.push(Span::styled(current_span_text.clone(), current_style));
                     current_span_text.clear();
                 }
-                let tab_text = ">   ";
-                let tab_style = if is_selected { style } else { Style::default().fg(Color::DarkGray) };
-                spans.push(Span::styled(tab_text, tab_style));
+                let tab_style = if is_selected {
+                    style
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(">   ", tab_style));
                 current_style = style;
             } else if c == '\n' {
-                // Handle newline (cursor might be here)
                 if is_secondary_cursor {
-                     if !current_span_text.is_empty() {
+                    if !current_span_text.is_empty() {
                         spans.push(Span::styled(current_span_text.clone(), current_style));
                         current_span_text.clear();
                     }
-                    spans.push(Span::styled(" ", style)); // Render cursor block
+                    spans.push(Span::styled(" ", style));
                 }
             } else {
                 if style != current_style {
@@ -477,24 +532,26 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
                 }
                 current_span_text.push(c);
             }
-            
+
             current_byte_idx += char_len;
         }
-        
+
         if !current_span_text.is_empty() {
             spans.push(Span::styled(current_span_text, current_style));
         }
-        
-        // Handle cursor at end of line
+
         if show_cursor {
-             for (i, cursor) in state.cursors.iter().enumerate() {
+            for (i, cursor) in state.cursors.iter().enumerate() {
                 if i != state.main_cursor_idx && cursor.head == current_byte_idx {
-                    spans.push(Span::styled(" ", Style::default().bg(theme.cursor_fg).fg(theme.bg)));
+                    spans.push(Span::styled(
+                        " ",
+                        Style::default().bg(theme.cursor_fg).fg(theme.bg),
+                    ));
                     break;
                 }
             }
         }
-        
+
         f.render_widget(
             Line::from(spans),
             Rect {
@@ -505,43 +562,137 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
             },
         );
     }
-    
-    // Set main cursor
-    if show_cursor {
-        let c_line = cursor_line;
-        if c_line >= start_line && c_line < end_line {
-            let screen_y = (c_line - start_line) as u16;
-            
-            // Calculate visual column accounting for tabs
-            let line = state.buffer.line(c_line);
-            let line_start = state.buffer.line_to_byte(c_line);
-            let col_byte_offset = main_cursor_head - line_start;
-            let line_slice = line.byte_slice(0..col_byte_offset);
-            
+
+    if show_cursor && visible_rows > 0 {
+        let mut screen_row_idx = None;
+        let mut iter_line = state.scroll_line;
+        let mut iter_wrap = state.scroll_wrap;
+        for row in 0..visible_rows {
+            if iter_line == cursor_line && iter_wrap == cursor_wrap {
+                screen_row_idx = Some(row as u16);
+                break;
+            }
+            let (next_line, next_wrap) =
+                state.advance_visual_position(iter_line, iter_wrap, 1, content_width);
+            if next_line == iter_line && next_wrap == iter_wrap {
+                break;
+            }
+            iter_line = next_line;
+            iter_wrap = next_wrap;
+        }
+
+        if let Some(screen_y) = screen_row_idx {
+            let cursor_line_slice = state.buffer.line(cursor_line);
+            let cursor_line_start = state.buffer.line_to_byte(cursor_line);
+            let wraps = state.wrap_segments_for_line(cursor_line, content_width);
+            let (wrap_start, _wrap_end) = wraps
+                .get(cursor_wrap)
+                .copied()
+                .unwrap_or((0, cursor_line_slice.len_bytes()));
+            let wrap_start_byte = cursor_line_start + wrap_start;
+            let cursor_rel = main_cursor_head.saturating_sub(wrap_start_byte);
+            let slice = cursor_line_slice.byte_slice(wrap_start..wrap_start + cursor_rel);
             let mut visual_col = 0;
-            for c in line_slice.chars() {
+            for c in slice.chars() {
                 if c == '\t' {
-                    visual_col += 4;
+                    visual_col += TAB_WIDTH;
                 } else {
-                    visual_col += 1; // Assuming 1 width for others (simplified)
+                    visual_col += 1;
                 }
             }
-            
-            let screen_x = (line_num_width + 1 + visual_col).min(area.width.saturating_sub(1) as usize) as u16;
+            let screen_x = (line_num_width + 1 + visual_col)
+                .min(area.width.saturating_sub(1) as usize) as u16;
             f.set_cursor_position((area.x + screen_x, area.y + screen_y));
-            
-            // Make cursor underline in WaitingForInput mode?
-            // User said "cursor still is not underline when its accepting input"
-            // This usually refers to the terminal cursor shape.
-            // We can't easily change terminal cursor shape via ratatui Frame.
-            // We need to print escape codes to stdout.
-            // But we are in raw mode.
-            // Crossterm has SetCursorStyle.
-            // We should do this in main loop or draw function but we need access to stdout/backend.
-            // Ratatui doesn't expose this directly in draw.
-            // We can do it in main.rs based on state.mode.
         }
     }
+}
+
+struct VisualSegment {
+    line_idx: usize,
+    wrap_idx: usize,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+fn collect_visible_segments(
+    state: &EditorState,
+    content_width: usize,
+    max_rows: usize,
+    total_lines: usize,
+) -> Vec<VisualSegment> {
+    let mut segments = Vec::new();
+    if max_rows == 0 || total_lines == 0 {
+        return segments;
+    }
+
+    let mut line_idx = state.scroll_line.min(total_lines.saturating_sub(1));
+    let mut wrap_idx = state.scroll_wrap;
+
+    while segments.len() < max_rows && line_idx < total_lines {
+        let wraps = state.wrap_segments_for_line(line_idx, content_width);
+        if wrap_idx >= wraps.len() {
+            line_idx += 1;
+            wrap_idx = 0;
+            continue;
+        }
+        let line_start = state.buffer.line_to_byte(line_idx);
+        let (rel_start, rel_end) = wraps[wrap_idx];
+        segments.push(VisualSegment {
+            line_idx,
+            wrap_idx,
+            start_byte: line_start + rel_start,
+            end_byte: line_start + rel_end,
+        });
+        wrap_idx += 1;
+    }
+
+    segments
+}
+
+fn active_highlight_span(
+    spans: &[crate::highlight::HighlightSpan],
+    cursor: &mut usize,
+    byte_idx: usize,
+) -> Option<usize> {
+    while *cursor < spans.len() && spans[*cursor].range.end <= byte_idx {
+        *cursor += 1;
+    }
+    if *cursor < spans.len() {
+        let span = &spans[*cursor];
+        if span.range.start <= byte_idx && byte_idx < span.range.end {
+            return Some(span.highlight_id);
+        }
+    }
+    None
+}
+
+fn style_for_highlight(name: &str, theme: &Theme) -> Style {
+    let color = if name.starts_with("keyword") {
+        Color::Rgb(235, 118, 0)
+    } else if name.starts_with("string") {
+        Color::Rgb(152, 195, 121)
+    } else if name.starts_with("comment") {
+        Color::Rgb(92, 99, 112)
+    } else if name.starts_with("function") {
+        Color::Rgb(97, 175, 239)
+    } else if name.starts_with("type") {
+        Color::Rgb(229, 192, 123)
+    } else if name.starts_with("constant")
+        || name.starts_with("number")
+        || name == "boolean"
+    {
+        Color::Rgb(209, 154, 102)
+    } else if name.contains("parameter") {
+        Color::Rgb(198, 120, 221)
+    } else if name.starts_with("tag") || name.starts_with("markup") {
+        Color::Rgb(224, 108, 117)
+    } else if name.starts_with("punctuation") || name.starts_with("operator") {
+        Color::Rgb(136, 192, 208)
+    } else {
+        theme.fg
+    };
+
+    Style::default().fg(color)
 }
 
 fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
@@ -566,7 +717,7 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     } else {
         format!("{} {} | Ln {}, Col {} | {}", icon.symbol, file_name, line + 1, col + 1, state.status_message)
     };*/
-    let rounded = "";
+    let _rounded = "";
     let pointed = "";
     let pointedl = "";
     // form:

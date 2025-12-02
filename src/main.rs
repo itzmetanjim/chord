@@ -1,20 +1,16 @@
 use std::io::stdout;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, PushKeyboardEnhancementFlags, KeyboardEnhancementFlags},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event, PushKeyboardEnhancementFlags, KeyboardEnhancementFlags},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use anyhow::Result;
 
-mod actions;
-mod input;
-mod state;
-mod ui;
-mod icons;
-mod theme;
-use state::EditorState;
-use actions::Action;
+use chord::input;
+use chord::state;
+use chord::ui;
+use chord::state::EditorState;
 
 fn main() -> Result<()> {
     // Parse CLI args

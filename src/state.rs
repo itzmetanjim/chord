@@ -1,8 +1,12 @@
 use ropey::Rope;
-use tree_sitter::{Parser, Tree, Language};
+use tree_sitter::{Parser, Tree};
 use regex::RegexBuilder;
 use crate::actions::{Action, Direction, Motion, TextObject, SelectionScope};
+use crate::highlight::HighlightManager;
 use arboard::Clipboard;
+use std::time::{Duration, Instant};
+
+pub(crate) const TAB_WIDTH: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -37,6 +41,15 @@ pub enum InputContext {
     SurroundTag,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotKind {
+    InsertChar,
+    InsertStr,
+    Delete,
+    Replace,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorMode {
     Normal,
@@ -59,11 +72,14 @@ pub struct EditorState {
     pub cursors: Vec<Cursor>,
     pub main_cursor_idx: usize,
     pub status_message: String,
-    pub status_time: std::time::Instant,
+    pub status_time: Instant,
     pub input_status_message: String, // For "Count: ...", "Surround: ..."
     pub parser: Parser,
+    parser_ready: bool,
+    pub highlight: HighlightManager,
     pub tree: Option<Tree>,
     pub scroll_line: usize,
+    pub scroll_wrap: usize,
     pub file_path: Option<std::path::PathBuf>,
     pub modified: bool,
     pub should_quit: bool,
@@ -81,18 +97,26 @@ pub struct EditorState {
     pub last_action: Option<Action>,
     pub surround_tag_buffer: String,
     pub status_timer: usize,
-    pub theme: crate::theme::Theme,
     pub find_regex: bool,
     pub find_case_sensitive: bool,
     pub find_matches: Vec<(usize, usize)>,
     pub find_matches_dirty: bool,
     pub current_match_index: Option<usize>,
+    pub count_mode_active: bool,
+    last_snapshot_kind: Option<SnapshotKind>,
+    tree_dirty: bool,
+    last_tree_update: Instant,
 }
 
 fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Option<Tree> {
     parser.parse(rope.to_string(), old_tree)
 }
 
+#[allow(
+    clippy::collapsible_else_if,
+    clippy::collapsible_if,
+    clippy::if_same_then_else
+)]
 impl EditorState {
     pub fn new(file_path: Option<std::path::PathBuf>) -> anyhow::Result<Self> {
         let (buffer, actual_path) = if let Some(ref path) = file_path {
@@ -107,10 +131,27 @@ impl EditorState {
         };
         
         let mut parser = Parser::new();
-        let language = tree_sitter_rust::LANGUAGE;
-        parser.set_language(&language.into()).expect("Error loading Rust grammar");
+        let mut highlight = HighlightManager::new();
+        let mut parser_ready = false;
 
-        let tree = parse_rope(&mut parser, &buffer, None);
+        if let Some(ref path) = actual_path {
+            let ext = path.extension().and_then(|ext| ext.to_str());
+            if let Some(lang) = highlight.set_language_for_extension(ext) {
+                if parser.set_language(&lang).is_ok() {
+                    parser_ready = true;
+                }
+            }
+        } else if let Some(lang) = highlight.set_language_by_name("rust") {
+            if parser.set_language(&lang).is_ok() {
+                parser_ready = true;
+            }
+        }
+
+        let tree = if parser_ready {
+            parse_rope(&mut parser, &buffer, None)
+        } else {
+            None
+        };
         
         let clipboard = Clipboard::new().ok();
 
@@ -119,11 +160,14 @@ impl EditorState {
             cursors: vec![Cursor::new(0)],
             main_cursor_idx: 0,
             status_message: String::new(),
-            status_time: std::time::Instant::now(),
+            status_time: Instant::now(),
             input_status_message: String::new(),
             parser,
+            parser_ready,
+            highlight,
             tree,
             scroll_line: 0,
+            scroll_wrap: 0,
             file_path: actual_path,
             modified: false,
             should_quit: false,
@@ -141,12 +185,15 @@ impl EditorState {
             last_action: None,
             surround_tag_buffer: String::new(),
             status_timer: 0,
-            theme: crate::theme::DARK_THEME,
             find_regex: false,
             find_case_sensitive: false,
             find_matches: Vec::new(),
             find_matches_dirty: true,
             current_match_index: None,
+            count_mode_active: false,
+            last_snapshot_kind: None,
+            tree_dirty: false,
+            last_tree_update: Instant::now(),
         })
     }
 
@@ -157,18 +204,163 @@ impl EditorState {
         (col_idx, line_idx)
     }
 
-    pub fn coord_to_byte(&self, col: usize, line: usize) -> usize {
-        if line >= self.buffer.len_lines() {
-            return self.buffer.len_bytes();
+    pub(crate) fn clamp_scroll_position(&mut self, content_width: usize) {
+        let total_lines = self.buffer.len_lines().max(1);
+        if self.scroll_line >= total_lines {
+            self.scroll_line = total_lines - 1;
+            self.scroll_wrap = 0;
         }
-        let line_start_byte = self.buffer.line_to_byte(line);
-        let byte_idx = line_start_byte + col;
-        let line_end_byte = self.buffer.line_to_byte(line + 1);
-        if byte_idx >= line_end_byte {
-            if line_end_byte == 0 { 0 } else { line_end_byte - 1 }
-        } else {
-            byte_idx
+        let wrap_count = self.wrap_count_for_line(self.scroll_line, content_width).max(1);
+        if self.scroll_wrap >= wrap_count {
+            self.scroll_wrap = wrap_count - 1;
         }
+    }
+
+    pub(crate) fn wrap_segments_for_line(&self, line_idx: usize, content_width: usize) -> Vec<(usize, usize)> {
+        let line = self.buffer.line(line_idx);
+        let width = content_width.max(1);
+        let mut segments = Vec::new();
+        let mut start_byte = 0;
+        let mut current_byte = 0;
+        let mut col = 0;
+
+        for c in line.chars() {
+            let char_len = c.len_utf8();
+            let char_width = if c == '\t' { TAB_WIDTH } else { 1 };
+
+            if c == '\n' {
+                if start_byte < current_byte {
+                    segments.push((start_byte, current_byte));
+                }
+                start_byte = current_byte + char_len;
+                current_byte += char_len;
+                col = 0;
+                continue;
+            }
+
+            if col + char_width > width && current_byte > start_byte {
+                segments.push((start_byte, current_byte));
+                start_byte = current_byte;
+                col = 0;
+            }
+
+            col += char_width;
+            current_byte += char_len;
+        }
+
+        let line_len = line.len_bytes();
+        if start_byte < line_len {
+            segments.push((start_byte, line_len));
+        }
+        if segments.is_empty() {
+            segments.push((0, 0));
+        }
+        segments
+    }
+
+    pub(crate) fn wrap_count_for_line(&self, line_idx: usize, content_width: usize) -> usize {
+        self.wrap_segments_for_line(line_idx, content_width).len().max(1)
+    }
+
+    pub(crate) fn advance_visual_position(
+        &self,
+        mut line_idx: usize,
+        mut wrap_idx: usize,
+        mut steps: usize,
+        content_width: usize,
+    ) -> (usize, usize) {
+        let total_lines = self.buffer.len_lines().max(1);
+        if line_idx >= total_lines {
+            line_idx = total_lines - 1;
+            wrap_idx = 0;
+        }
+        while steps > 0 {
+            let wrap_count = self.wrap_count_for_line(line_idx, content_width).max(1);
+            if wrap_idx + 1 < wrap_count {
+                wrap_idx += 1;
+            } else {
+                if line_idx + 1 >= total_lines {
+                    wrap_idx = wrap_count - 1;
+                    break;
+                }
+                line_idx += 1;
+                wrap_idx = 0;
+            }
+            steps -= 1;
+        }
+        (line_idx, wrap_idx)
+    }
+
+    pub(crate) fn retreat_visual_position(
+        &self,
+        mut line_idx: usize,
+        mut wrap_idx: usize,
+        mut steps: usize,
+        content_width: usize,
+    ) -> (usize, usize) {
+        let total_lines = self.buffer.len_lines().max(1);
+        if line_idx >= total_lines {
+            line_idx = total_lines - 1;
+            wrap_idx = self.wrap_count_for_line(line_idx, content_width).saturating_sub(1);
+        }
+        while steps > 0 {
+            if wrap_idx > 0 {
+                wrap_idx -= 1;
+            } else {
+                if line_idx == 0 {
+                    return (0, 0);
+                }
+                line_idx -= 1;
+                wrap_idx = self.wrap_count_for_line(line_idx, content_width).saturating_sub(1);
+            }
+            steps -= 1;
+        }
+        (line_idx, wrap_idx)
+    }
+
+    pub(crate) fn wrap_index_for_byte(&self, line_idx: usize, byte_idx: usize, content_width: usize) -> usize {
+        let line_start = self.buffer.line_to_byte(line_idx);
+        let relative = byte_idx.saturating_sub(line_start);
+        let segments = self.wrap_segments_for_line(line_idx, content_width);
+        for (idx, (start, end)) in segments.iter().enumerate() {
+            if relative < *end || idx == segments.len() - 1 {
+                if relative < *start {
+                    return idx;
+                }
+                return idx;
+            }
+        }
+        segments.len().saturating_sub(1)
+    }
+
+    pub(crate) fn byte_for_visual_col(
+        &self,
+        line_idx: usize,
+        wrap_idx: usize,
+        col: usize,
+        content_width: usize,
+    ) -> usize {
+        let segments = self.wrap_segments_for_line(line_idx, content_width);
+        let line = self.buffer.line(line_idx);
+        let line_start = self.buffer.line_to_byte(line_idx);
+        let (start_rel, end_rel) = segments
+            .get(wrap_idx)
+            .copied()
+            .unwrap_or_else(|| {
+                let len = line.len_bytes();
+                (len, len)
+            });
+        let mut current_col = 0;
+        let mut current_byte_rel = start_rel;
+        for c in line.byte_slice(start_rel..end_rel).chars() {
+            let char_width = if c == '\t' { TAB_WIDTH } else { 1 };
+            if current_col + char_width > col {
+                break;
+            }
+            current_col += char_width;
+            current_byte_rel += c.len_utf8();
+        }
+        line_start + current_byte_rel
     }
 
     pub fn handle_action(&mut self, action: Action) {
@@ -242,12 +434,48 @@ impl EditorState {
             return;
         }
 
-        // Handle Count Mode Input
+        if self.count_mode_active {
+            match action {
+                Action::InsertChar(c) => {
+                    if c.is_ascii_digit() {
+                        self.pending_count.push(c);
+                        self.input_status_message = format!("Count: {}", self.pending_count);
+                        return;
+                    } else {
+                        self.cancel_count_mode();
+                    }
+                }
+                Action::Delete(Motion::Char, Direction::Backward) => {
+                    self.pending_count.pop();
+                    if self.pending_count.is_empty() {
+                        self.input_status_message = "Count: ".to_string();
+                    } else {
+                        self.input_status_message = format!("Count: {}", self.pending_count);
+                    }
+                    return;
+                }
+                Action::ClearSelection | Action::Quit => {
+                    self.cancel_count_mode();
+                    return;
+                }
+                _ => {
+                    self.count_mode_active = false;
+                    if self.pending_count.is_empty() {
+                        self.input_status_message.clear();
+                    } else {
+                        self.input_status_message = format!("Count: {}", self.pending_count);
+                    }
+                }
+            }
+        }
+
+        // Handle Count Mode Input via quick shortcuts
         if let Action::Debug(ref msg) = action {
             if msg.starts_with("QuickCount ") {
                 let digit = msg.trim_start_matches("QuickCount ");
                 self.pending_count.push_str(digit);
                 self.input_status_message = format!("Count: {}", self.pending_count);
+                self.count_mode_active = false;
                 return;
             }
         }
@@ -255,16 +483,35 @@ impl EditorState {
         let count = if !self.pending_count.is_empty() {
             let c = self.pending_count.parse::<usize>().unwrap_or(1);
             self.pending_count.clear();
+            self.count_mode_active = false;
             self.input_status_message.clear();
             c.min(10000)
         } else {
+            if self.count_mode_active {
+                self.count_mode_active = false;
+                self.input_status_message.clear();
+            }
             1
         };
 
-        let repeatable = match action {
-            Action::Quit | Action::ForceQuit | Action::Save | Action::SaveAs | Action::Open | Action::Help | Action::Redraw | Action::CommandPalette | Action::EnterCountMode | Action::Debug(_) | Action::Repeat | Action::Undo | Action::Redo | Action::PromptCancel | Action::PromptExit => false,
-            _ => true,
-        };
+        let repeatable = !matches!(
+            action,
+            Action::Quit
+                | Action::ForceQuit
+                | Action::Save
+                | Action::SaveAs
+                | Action::Open
+                | Action::Help
+                | Action::Redraw
+                | Action::CommandPalette
+                | Action::EnterCountMode
+                | Action::Debug(_)
+                | Action::Repeat
+                | Action::Undo
+                | Action::Redo
+                | Action::PromptCancel
+                | Action::PromptExit
+        );
         
         if repeatable {
             self.last_action = Some(action.clone());
@@ -280,7 +527,57 @@ impl EditorState {
 
     pub fn set_status_message(&mut self, message: String) {
         self.status_message = message;
-        self.status_time = std::time::Instant::now();
+        self.status_time = Instant::now();
+    }
+
+    fn prepare_snapshot(&mut self, kind: SnapshotKind) {
+        if self.last_snapshot_kind != Some(kind) {
+            self.snapshot();
+        }
+        self.last_snapshot_kind = Some(kind);
+    }
+
+    fn reset_snapshot_kind(&mut self) {
+        self.last_snapshot_kind = None;
+    }
+
+    fn mark_tree_dirty(&mut self) {
+        self.tree_dirty = true;
+        self.find_matches_dirty = true;
+    }
+
+    fn refresh_tree_if_needed(&mut self) {
+        if self.parser_ready && self.tree_dirty && self.last_tree_update.elapsed() >= Duration::from_millis(200) {
+            self.update_tree();
+        }
+    }
+
+    fn configure_language_from_path(&mut self) {
+        let ext = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str());
+        
+        // Always clear the old tree when switching languages to prevent
+        // tree-sitter from using incompatible tree data
+        self.tree = None;
+        
+        if let Some(language) = self.highlight.set_language_for_extension(ext) {
+            self.parser_ready = self.parser.set_language(&language).is_ok();
+        } else {
+            self.parser_ready = false;
+        }
+
+        if self.parser_ready {
+            self.mark_tree_dirty();
+        }
+    }
+
+    fn cancel_count_mode(&mut self) {
+        self.count_mode_active = false;
+        self.pending_count.clear();
+        self.input_status_message.clear();
     }
 
     pub fn on_find_settings_changed(&mut self) {
@@ -458,6 +755,23 @@ impl EditorState {
     }
 
     fn perform_action(&mut self, action: Action) {
+        let editing_action = matches!(
+            action,
+            Action::InsertChar(_)
+                | Action::InsertNewline
+                | Action::InsertTab
+                | Action::Delete(_, _)
+                | Action::DeleteTextObject(_, _)
+                | Action::ForceIndent
+                | Action::ForceDedent
+                | Action::Dedent
+                | Action::Paste
+                | Action::Cut
+        );
+        if !editing_action {
+            self.reset_snapshot_kind();
+        }
+
         match action {
             Action::Quit => {
                 if self.modified {
@@ -503,7 +817,11 @@ impl EditorState {
             Action::Redraw => { /* Just triggers redraw in main loop */ },
             Action::PromptCancel | Action::PromptExit => { /* handled inside prompt mode */ },
             Action::CommandPalette => self.enter_prompt(PromptType::Command),
-            Action::EnterCountMode => self.set_status_message("Count Mode (Not Implemented)".to_string()),
+            Action::EnterCountMode => {
+                self.count_mode_active = true;
+                self.pending_count.clear();
+                self.input_status_message = "Count: ".to_string();
+            }
             
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
@@ -560,7 +878,7 @@ impl EditorState {
                 }
             },
             Action::Delete(motion, direction) => self.delete(motion, direction),
-            Action::DeleteTextObject(obj) => self.delete_text_object(obj),
+            Action::DeleteTextObject(obj, scope) => self.delete_text_object(obj, scope),
             
             Action::SelectTextObject(obj, scope) => self.select_text_object(obj, scope),
             
@@ -1007,16 +1325,19 @@ impl EditorState {
         match prompt_type {
              PromptType::SaveAs => {
                  self.file_path = Some(path);
+                     self.configure_language_from_path();
                  if let Err(e) = self.save() {
                      self.status_message = format!("Error saving: {}", e);
                  } else {
                      self.status_message = "Saved!".to_string();
                      self.modified = false;
+                         self.update_tree();
                  }
              }
              PromptType::Open => {
                  if self.modified {
                       self.status_message = "Unsaved changes! Press C-q (or C-o) again to override or C-s to save".to_string();
+                      self.status_timer = 300; // Show for ~5 seconds
                       self.pending_open_path = Some(path);
                  } else {
                      if let Err(e) = self.open(path) {
@@ -1058,6 +1379,7 @@ impl EditorState {
         let content = std::fs::read_to_string(&path)?;
         self.buffer = Rope::from_str(&content);
         self.file_path = Some(path);
+        self.configure_language_from_path();
         self.cursors = vec![Cursor::new(0)];
         self.main_cursor_idx = 0;
         self.modified = false;
@@ -1291,31 +1613,12 @@ impl EditorState {
                 0
             }
             
-            (Motion::Page, Direction::Forward) => { // PageDown
-                let line_idx = buffer.byte_to_line(pos);
-                let target_line = (line_idx + 20).min(buffer.len_lines().saturating_sub(1));
-                let target_line_start = buffer.line_to_byte(target_line);
-                let current_col = pos - buffer.line_to_byte(line_idx);
-                let target_line_len = buffer.line(target_line).len_bytes();
-                let new_col = current_col.min(target_line_len.saturating_sub(1));
-                target_line_start + new_col
-            }
-            (Motion::Page, Direction::Backward) => { // PageUp
-                let line_idx = buffer.byte_to_line(pos);
-                let target_line = line_idx.saturating_sub(20); // Approx page size
-                let target_line_start = buffer.line_to_byte(target_line);
-                let current_col = pos - buffer.line_to_byte(line_idx);
-                let target_line_len = buffer.line(target_line).len_bytes();
-                let new_col = current_col.min(target_line_len.saturating_sub(1));
-                target_line_start + new_col
-            }
-            
             _ => pos, 
         }
     }
 
     fn insert_char(&mut self, c: char) {
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::InsertChar);
         
         // Sort cursors ascending to handle offsets correctly
         self.cursors.sort_by_key(|c| c.head);
@@ -1367,12 +1670,12 @@ impl EditorState {
         }
         
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.merge_cursors();
     }
 
     fn insert_str(&mut self, s: &str) {
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::InsertStr);
         self.cursors.sort_by_key(|c| c.head);
         let mut accumulated_offset: isize = 0;
         
@@ -1401,12 +1704,12 @@ impl EditorState {
             accumulated_offset += local_offset;
         }
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.merge_cursors();
     }
 
     fn delete(&mut self, motion: Motion, direction: Direction) {
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::Delete);
         self.cursors.sort_by_key(|c| c.head);
         let mut accumulated_offset: isize = 0;
         
@@ -1448,7 +1751,34 @@ impl EditorState {
                     }
                 }
                 (Motion::Word, Direction::Backward) => {
-                    let new_head = Self::move_position(&self.buffer, cursor.head, Motion::Word, Direction::Left, &mut None);
+                    let mut curr = cursor.head;
+                    if curr == 0 { continue; }
+                    
+                    let prev_char_idx = self.buffer.byte_to_char(curr) - 1;
+                    let prev_char = self.buffer.char(prev_char_idx);
+                    
+                    let new_head = if prev_char.is_whitespace() {
+                        // Delete whitespace only
+                        while curr > 0 {
+                            let p_idx = self.buffer.byte_to_char(curr) - 1;
+                            let p = self.buffer.char(p_idx);
+                            if !p.is_whitespace() { break; }
+                            curr = self.buffer.char_to_byte(p_idx);
+                        }
+                        curr
+                    } else {
+                        // Delete word (alphanumeric or other)
+                        let cat = if prev_char.is_alphanumeric() || prev_char == '_' { 2 } else { 1 };
+                        while curr > 0 {
+                            let p_idx = self.buffer.byte_to_char(curr) - 1;
+                            let p = self.buffer.char(p_idx);
+                            let p_cat = if p.is_whitespace() { 0 } else if p.is_alphanumeric() || p == '_' { 2 } else { 1 };
+                            if p_cat != cat { break; }
+                            curr = self.buffer.char_to_byte(p_idx);
+                        }
+                        curr
+                    };
+                    
                     if new_head < cursor.head {
                         self.buffer.remove(new_head..cursor.head);
                         local_offset -= (cursor.head - new_head) as isize;
@@ -1456,18 +1786,46 @@ impl EditorState {
                     }
                 }
                 (Motion::Word, Direction::Forward) => {
-                    let new_head = Self::move_position(&self.buffer, cursor.head, Motion::Word, Direction::Right, &mut None);
-                    if new_head > cursor.head {
-                        self.buffer.remove(cursor.head..new_head);
-                        local_offset -= (new_head - cursor.head) as isize;
-                    }
+                     let mut curr = cursor.head;
+                     let len = self.buffer.len_bytes();
+                     if curr >= len { continue; }
+                     
+                     let char_idx = self.buffer.byte_to_char(curr);
+                     let c = self.buffer.char(char_idx);
+                     
+                     let new_head = if c.is_whitespace() {
+                         // Delete whitespace
+                         while curr < len {
+                             let c_idx = self.buffer.byte_to_char(curr);
+                             let ch = self.buffer.char(c_idx);
+                             if !ch.is_whitespace() { break; }
+                             curr += ch.len_utf8();
+                         }
+                         curr
+                     } else {
+                         // Delete word
+                         let cat = if c.is_alphanumeric() || c == '_' { 2 } else { 1 };
+                         while curr < len {
+                             let c_idx = self.buffer.byte_to_char(curr);
+                             let ch = self.buffer.char(c_idx);
+                             let ch_cat = if ch.is_whitespace() { 0 } else if ch.is_alphanumeric() || ch == '_' { 2 } else { 1 };
+                             if ch_cat != cat { break; }
+                             curr += ch.len_utf8();
+                         }
+                         curr
+                     };
+                     
+                     if new_head > cursor.head {
+                         self.buffer.remove(cursor.head..new_head);
+                         local_offset -= (new_head - cursor.head) as isize;
+                     }
                 }
                 _ => {} 
             }
             accumulated_offset += local_offset;
         }
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.merge_cursors();
     }
 
@@ -1536,7 +1894,7 @@ impl EditorState {
         };
 
         if !text.is_empty() {
-            self.snapshot();
+            self.prepare_snapshot(SnapshotKind::Replace);
             self.cursors.sort_by_key(|c| std::cmp::Reverse(c.head));
             for cursor in &mut self.cursors {
                 if let Some(anchor) = cursor.anchor {
@@ -1550,15 +1908,21 @@ impl EditorState {
                 cursor.head += text.len();
             }
             self.modified = true;
-            self.update_tree();
+            self.mark_tree_dirty();
             self.merge_cursors();
         }
     }
 
     fn update_tree(&mut self) {
+        if !self.parser_ready {
+            self.tree_dirty = false;
+            return;
+        }
         let tree = parse_rope(&mut self.parser, &self.buffer, self.tree.as_ref());
         self.tree = tree;
         self.find_matches_dirty = true;
+        self.tree_dirty = false;
+        self.last_tree_update = Instant::now();
     }
 
     // Stubs for new actions
@@ -1661,9 +2025,7 @@ impl EditorState {
                     // Usually means finding the word start that is vertically aligned or closest.
                     // Let's just use move_position logic but reset preferred column?
                     // Actually, let's try to find a word start near the current column.
-                    let current_col = new_cursor.head - self.buffer.line_to_byte(line_idx);
                     let target_line_start = self.buffer.line_to_byte(target_line_idx);
-                    let target_pos_approx = target_line_start + current_col;
                     
                     // Now find word start backward from there?
                     // Or just use the position?
@@ -1907,12 +2269,12 @@ impl EditorState {
         }
     }
 
-    fn delete_text_object(&mut self, obj: TextObject) {
-        self.snapshot();
+    fn delete_text_object(&mut self, obj: TextObject, scope: SelectionScope) {
+        self.prepare_snapshot(SnapshotKind::Delete);
         
         let mut ranges = Vec::new();
         for cursor in &self.cursors {
-            ranges.push(self.get_text_object_range(cursor.head, obj.clone(), SelectionScope::Around));
+            ranges.push(self.get_text_object_range(cursor.head, obj, scope));
         }
         
         ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
@@ -1943,13 +2305,13 @@ impl EditorState {
         }
         
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.merge_cursors();
     }
 
     fn select_text_object(&mut self, obj: TextObject, scope: SelectionScope) {
         let updates: Vec<(usize, usize, usize)> = self.cursors.iter().enumerate().map(|(i, c)| {
-            let (start, end) = self.get_text_object_range(c.head, obj.clone(), scope.clone());
+            let (start, end) = self.get_text_object_range(c.head, obj, scope);
             (i, start, end)
         }).collect();
         
@@ -1961,7 +2323,7 @@ impl EditorState {
         }
     }
     fn surround_tag(&mut self, s: &str) {
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::Other);
         let (open_s, close_s) = if s.chars().count() == 1 {
             let c = s.chars().next().unwrap();
             match c {
@@ -1992,7 +2354,7 @@ impl EditorState {
             }
         }
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.merge_cursors();
     }
 
@@ -2029,10 +2391,6 @@ impl EditorState {
         }
     }
 
-    pub fn find_prev(&mut self) {
-        self.find_next(true);
-    }
-
     pub fn replace_all(&mut self) {
         if self.find_query.is_empty() { return; }
         if !self.ensure_find_matches() { return; }
@@ -2041,7 +2399,7 @@ impl EditorState {
             return;
         }
 
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::Replace);
         let matches = self.find_matches.clone();
         let replace_len = self.replace_query.len();
 
@@ -2054,7 +2412,7 @@ impl EditorState {
         }
 
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.find_matches_dirty = true;
         self.set_status_message(format!("Replaced {} matches", matches.len()));
     }
@@ -2079,7 +2437,7 @@ impl EditorState {
         }
 
         let (start, end) = self.find_matches[target_idx];
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::Replace);
         self.buffer.remove(start..end);
         self.buffer.insert(start, &self.replace_query);
         let old_len = end - start;
@@ -2091,7 +2449,7 @@ impl EditorState {
         self.cursors = vec![cursor];
         self.main_cursor_idx = 0;
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
         self.find_matches_dirty = true;
         self.set_status_message("Replaced".to_string());
         self.find_next(false);
@@ -2103,10 +2461,11 @@ impl EditorState {
                 self.status_message.clear();
             }
         }
+        self.refresh_tree_if_needed();
     }
 
     fn indent(&mut self, increase: bool) {
-        self.snapshot();
+        self.prepare_snapshot(SnapshotKind::Other);
         let mut lines_processed = std::collections::HashSet::new();
 
         for cursor in &self.cursors {
@@ -2164,7 +2523,7 @@ impl EditorState {
             }
         }
         self.modified = true;
-        self.update_tree();
+        self.mark_tree_dirty();
     }
 
     fn find_char(&mut self, c: char, direction: Direction, extend_selection: bool) {
@@ -2201,5 +2560,28 @@ impl EditorState {
         self.find_next(false);
         self.status_message = format!("Leaped to {}", query);
         self.mode = EditorMode::Normal;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_mode_matches_manual_repeat() {
+        let mut counted = EditorState::new(None).expect("state");
+        counted.handle_action(Action::EnterCountMode);
+        counted.handle_action(Action::InsertChar('1'));
+        counted.handle_action(Action::InsertChar('2'));
+        counted.handle_action(Action::Move(Motion::Line, Direction::Down));
+
+        let mut manual = EditorState::new(None).expect("state");
+        for _ in 0..12 {
+            manual.handle_action(Action::Move(Motion::Line, Direction::Down));
+        }
+
+        assert_eq!(counted.cursors[0].head, manual.cursors[0].head);
+        assert!(!counted.count_mode_active);
+        assert!(counted.pending_count.is_empty());
     }
 }

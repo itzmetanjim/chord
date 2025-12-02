@@ -16,8 +16,6 @@ pub enum Motion {
     Line,
     File,
     Page,
-    // For text objects
-    TextObject(TextObject),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +61,7 @@ pub enum Action {
     InsertChar(char),
     InsertNewline,
     Delete(Motion, Direction), // e.g. Delete Char Backward (Backspace)
-    DeleteTextObject(TextObject), // M-Backspace
+    DeleteTextObject(TextObject, SelectionScope), // M-Backspace
     
     // Block Selection
     BlockSelect(Motion, Direction),
