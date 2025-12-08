@@ -625,7 +625,7 @@ impl EditorState {
                 (Rope::new(), Some(path.clone()))
             }
         } else {
-            (Rope::from_str("fn main() {\n    println!(\"Hello, Chord!\");\n}"), None)
+            (Rope::from_str("fn main() {\n    println!(\"Hello, Shelledit!\");\n}"), None)
         };
         
         let mut parser = Parser::new();

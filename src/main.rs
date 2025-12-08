@@ -7,10 +7,10 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use anyhow::Result;
 
-use chord::input;
-use chord::state;
-use chord::ui;
-use chord::state::EditorState;
+use shelledit::input;
+use shelledit::state;
+use shelledit::ui;
+use shelledit::state::EditorState;
 
 fn main() -> Result<()> {
     //Parse CLI args

@@ -1,5 +1,5 @@
-use chord::state::EditorState;
-use chord::actions::{Action, Motion, Direction, TextObject, SelectionScope};
+use shelledit::state::EditorState;
+use shelledit::actions::{Action, Motion, Direction, TextObject, SelectionScope};
 use ropey::Rope;
 
 #[test]
