@@ -871,8 +871,8 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
     
     let content_area = Rect {
         x: area.x,
-        y: area.y + 1,
-        width: area.width.saturating_sub(1), //Leave space for border
+            y: area.y + 1,
+            width: area.width, // Use full width so selection/background reach the border-adjacent column
         height: area.height.saturating_sub(1),
     };
     
@@ -880,7 +880,7 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
     let title_text = format!(" {} ", folder_name.to_uppercase());
     let title_display_width = unicode_width::UnicodeWidthStr::width(title_text.as_str()) as u16;
     //Reserve 1 cell for the right border
-    let available = area.width.saturating_sub(1);
+        let available = area.width;
     let padding_len = available.saturating_sub(title_display_width);
     
     let header = Line::from(vec![
@@ -898,7 +898,7 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
     ]);
     f.render_widget(Paragraph::new(header), header_area);
 
-    //Cover the column just before the border with explorer background to avoid stray color
+    //Cover the column just before the border with header/content background to avoid stray color
     if area.width > 0 {
         let stripe = Rect {
             x: area.x + area.width - 1,
@@ -907,7 +907,7 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
             height: area.height,
         };
         f.render_widget(
-            Block::default().style(Style::default().bg(Color::Rgb(24, 24, 24))),
+            Block::default().style(Style::default().bg(Color::Rgb(60, 60, 60))),
             stripe,
         );
     }

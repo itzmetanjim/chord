@@ -39,6 +39,7 @@ pub enum Action {
     Save,
     SaveAs,
     Open,
+    OpenNative,
     Help,
     Undo,
     Redo,

@@ -1338,7 +1338,12 @@ impl EditorState {
             Action::Open => {
                 if self.pending_open_path.is_some() && self.status_message.contains("Unsaved changes") {
                     if let Some(path) = self.pending_open_path.take() {
-                        if let Err(e) = self.open_with_root(path, true) {
+                        let result = if path.is_dir() {
+                            self.open_directory(path.clone())
+                        } else {
+                            self.open_with_root(path, true)
+                        };
+                        if let Err(e) = result {
                             self.set_status_message(format!("Error opening: {}", e));
                         } else {
                             self.set_status_message("Opened!".to_string());
@@ -1346,6 +1351,18 @@ impl EditorState {
                     }
                 } else {
                     self.enter_prompt(PromptType::Open);
+                }
+            }
+            Action::OpenNative => {
+                match self.open_native_dialog() {
+                    Ok(Some(())) => { /* status set inside */ }
+                    Ok(None) => {
+                        // cancelled; do nothing
+                    }
+                    Err(err) => {
+                        self.set_status_message(format!("Native dialog failed: {}. Falling back to in-app Open.", err));
+                        self.enter_prompt(PromptType::Open);
+                    }
                 }
             }
             Action::NewFile => self.start_inline_new_file(None),
@@ -1964,41 +1981,46 @@ impl EditorState {
         match prompt_type {
              PromptType::SaveAs => {
                  self.file_path = Some(path);
-                     self.configure_language_from_path();
+                 self.configure_language_from_path();
                  if let Err(e) = self.save() {
-                     self.status_message = format!("Error saving: {}", e);
+                     self.set_status_message(format!("Error saving: {}", e));
                  } else {
-                     self.status_message = "Saved!".to_string();
+                     self.set_status_message("Saved!".to_string());
                      self.modified = false;
-                         self.update_tree();
+                     self.update_tree();
                  }
              }
              PromptType::Open => {
                  if self.modified {
-                      self.status_message = "Unsaved changes! Press C-q (or C-o) again to override or C-s to save".to_string();
-                      self.status_timer = 300; //Show for ~5 seconds
-                      self.pending_open_path = Some(path);
+                     self.set_status_message("Unsaved changes! Press C-q (or C-o) again to override or C-s to save".to_string());
+                     self.pending_open_path = Some(path);
                  } else {
-                     if let Err(e) = self.open_with_root(path, true) {
-                         self.status_message = format!("Error opening: {}", e);
+                     if path.is_dir() {
+                         if let Err(e) = self.open_directory(path.clone()) {
+                             self.set_status_message(format!("Error opening folder: {}", e));
+                         } else {
+                             self.set_status_message("Opened folder".to_string());
+                         }
+                     } else if let Err(e) = self.open_with_root(path, true) {
+                         self.set_status_message(format!("Error opening: {}", e));
                      } else {
-                         self.status_message = "Opened!".to_string();
+                         self.set_status_message("Opened!".to_string());
                      }
                  }
              }
              PromptType::NewFile => {
                  if let Err(e) = self.create_file_at(path) {
-                     self.status_message = format!("Error creating file: {}", e);
+                     self.set_status_message(format!("Error creating file: {}", e));
                  } else {
-                     self.status_message = "File created".to_string();
+                     self.set_status_message("File created".to_string());
                      self.refresh_explorer();
                  }
              }
              PromptType::NewFolder => {
                  if let Err(e) = self.create_folder_at(path) {
-                     self.status_message = format!("Error creating folder: {}", e);
+                     self.set_status_message(format!("Error creating folder: {}", e));
                  } else {
-                     self.status_message = "Folder created".to_string();
+                     self.set_status_message("Folder created".to_string());
                      self.refresh_explorer();
                  }
              }
@@ -2128,7 +2150,27 @@ impl EditorState {
             } else {
                 None
             };
-            
+
+            // If invoked from Open dialog, stay in prompt and ask for name in that directory
+            if let Some(sel) = &self.context_selection {
+                if sel.location == ContextLocation::OpenDialog {
+                    self.clear_context_menu();
+                    let target_dir = self.context_target_dir();
+                    match item.action {
+                        Action::NewFile => {
+                            self.enter_prompt_with_base(PromptType::NewFile, Some(target_dir));
+                        }
+                        Action::NewFolder => {
+                            self.enter_prompt_with_base(PromptType::NewFolder, Some(target_dir));
+                        }
+                        Action::ExplorerReload => self.explorer_reload(),
+                        Action::ExplorerCollapse => self.explorer_collapse_all(),
+                        _ => {}
+                    }
+                    return;
+                }
+            }
+
             self.clear_context_menu();
             match item.action {
                 Action::NewFile => {
@@ -2293,6 +2335,112 @@ impl EditorState {
         self.redo_stack.clear();
         self.update_tree();
         Ok(())
+    }
+
+    fn open_directory(&mut self, dir: std::path::PathBuf) -> anyhow::Result<()> {
+        if !dir.is_dir() {
+            return Err(anyhow::anyhow!("Not a directory"));
+        }
+        self.explorer_root = dir;
+        if self.show_file_explorer {
+            self.refresh_explorer();
+        }
+        self.file_path = None;
+        self.buffer = Rope::from_str("");
+        self.cursors = vec![Cursor::new(0)];
+        self.main_cursor_idx = 0;
+        self.modified = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.update_tree();
+        Ok(())
+    }
+
+    fn open_native_dialog(&mut self) -> anyhow::Result<Option<()>> {
+        let path = Self::run_native_file_dialog()?;
+        if let Some(path) = path {
+            if path.is_dir() {
+                self.open_directory(path.clone())?;
+                self.set_status_message("Opened folder".to_string());
+            } else {
+                self.open_with_root(path, true)?;
+                self.set_status_message("Opened!".to_string());
+            }
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+
+    fn run_native_file_dialog() -> anyhow::Result<Option<std::path::PathBuf>> {
+        #[cfg(target_os = "macos")]
+        {
+            let script = r#"POSIX path of (choose file with prompt \"Open file or folder\" default location (path to desktop))"#;
+            let out = std::process::Command::new("osascript").arg("-e").arg(script).output();
+            if let Ok(output) = out {
+                if output.status.success() {
+                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        let p = std::path::PathBuf::from(&s);
+                        if p.is_dir() || p.is_file() {
+                            return Ok(Some(p));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps = r#"
+Add-Type -AssemblyName System.windows.forms | Out-Null;
+$d = New-Object System.Windows.Forms.OpenFileDialog;
+$d.CheckFileExists = $false;
+$d.ValidateNames = $false;
+$d.FileName = "Select a file or folder";
+if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
+"#;
+            let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", ps]).output();
+            if let Ok(output) = out {
+                if output.status.success() {
+                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        let p = std::path::PathBuf::from(&s);
+                        if p.is_dir() || p.is_file() {
+                            return Ok(Some(p));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let try_cmd = |cmd: &str, args: &[&str]| -> Option<std::path::PathBuf> {
+                let output = std::process::Command::new(cmd).args(args).output().ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if s.is_empty() {
+                    return None;
+                }
+                let p = std::path::PathBuf::from(&s);
+                if p.is_dir() || p.is_file() {
+                    Some(p)
+                } else {
+                    None
+                }
+            };
+
+            if let Some(p) = try_cmd("zenity", &["--file-selection", "--filename", "~/"]) {
+                return Ok(Some(p));
+            }
+            if let Some(p) = try_cmd("kdialog", &["--getopenfilename"]) {
+                return Ok(Some(p));
+            }
+        }
+
+        Err(anyhow::anyhow!("No native dialog available"))
     }
 
     fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
