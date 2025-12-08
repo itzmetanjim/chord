@@ -13,7 +13,7 @@ use chord::ui;
 use chord::state::EditorState;
 
 fn main() -> Result<()> {
-    // Parse CLI args
+    //Parse CLI args
     let args: Vec<String> = std::env::args().collect();
     let file_path = if args.len() > 1 {
         Some(std::path::PathBuf::from(&args[1]))
@@ -21,22 +21,22 @@ fn main() -> Result<()> {
         None
     };
 
-    // 1. SETUP TERMINAL
+    //1. SETUP TERMINAL
     enable_raw_mode()?;
     let mut stdout = stdout();
     execute!(
         stdout, 
         EnterAlternateScreen, 
         EnableMouseCapture,
-        crossterm::cursor::SetCursorStyle::SteadyBar, // Line cursor
-        // THIS IS CRITICAL FOR YOUR SHORTCUTS (C-i vs Tab, Shift+Arrows)
+        crossterm::cursor::SetCursorStyle::SteadyBar, //Line cursor
+        //THIS IS CRITICAL FOR YOUR SHORTCUTS (C-i vs Tab, Shift+Arrows)
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES |
             KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         )
     )?;
 
-    // Panic Hook to restore terminal
+    //Panic Hook to restore terminal
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
@@ -48,17 +48,17 @@ fn main() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Initialize State
+    //Initialize State
     let mut state = EditorState::new(file_path)?;
 
-    // 2. RUN APP LOOP
+    //2. RUN APP LOOP
     let res = run_app(&mut terminal, &mut state);
 
-    // 3. CLEANUP (Must run or terminal breaks)
+    //3. CLEANUP (Must run or terminal breaks)
     disable_raw_mode()?;
     execute!(std::io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
-    // Note: You usually need to PopKeyboardEnhancementFlags here too, but exiting cleans up mostly.
-    // Ideally we should pop them.
+    //Note: You usually need to PopKeyboardEnhancementFlags here too, but exiting cleans up mostly.
+    //Ideally we should pop them.
     execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags)?;
     
     if let Err(err) = res {
@@ -69,12 +69,12 @@ fn main() -> Result<()> {
 
 fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, state: &mut EditorState) -> Result<()> {
     loop {
-        // Update cursor style based on mode
+        //Update cursor style based on mode
         match state.mode {
             state::EditorMode::Normal => {
                 execute!(std::io::stdout(), crossterm::cursor::SetCursorStyle::SteadyBar)?;
             }
-            state::EditorMode::Prompt { .. } | state::EditorMode::WaitingForInput { .. } => {
+            state::EditorMode::Prompt { .. } | state::EditorMode::WaitingForInput { .. } | state::EditorMode::InlineInput { .. } => {
                 execute!(std::io::stdout(), crossterm::cursor::SetCursorStyle::SteadyUnderScore)?;
             }
         }
@@ -88,15 +88,36 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, state: &m
         if event::poll(std::time::Duration::from_millis(16))? {
             match event::read()? {
                 Event::Key(key) => {
-                    if let Some(action) = input::get_action(key) {
-                        // Reset status timer on action if it sets a message
-                        // But handle_action sets message.
-                        // We need to know if message changed.
-                        // Let's just update status_time in handle_action whenever we set status_message.
-                        // But handle_action is in state.rs.
-                        // We can't easily hook it here.
-                        // But we added status_time to state.
-                        // So we need to update status_time when setting status_message in state.rs.
+                    //Handle terminal input when focused
+                    if state.terminal_focused && state.show_terminal {
+                        use crossterm::event::{KeyCode, KeyModifiers};
+                        match key.code {
+                            KeyCode::Esc => {
+                                state.unfocus_terminal();
+                            }
+                            KeyCode::Char('`') if key.modifiers == KeyModifiers::CONTROL => {
+                                state.toggle_terminal();
+                            }
+                            KeyCode::Char('2') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => {
+                                state.toggle_terminal();
+                            }
+                            KeyCode::F(3) => {
+                                state.toggle_terminal();
+                            }
+                            _ => {
+                                //Send all other keys to the PTY
+                                state.terminal_send_key(key);
+                            }
+                        }
+                    } else if let Some(action) = input::get_action(key) {
+                        //Reset status timer on action if it sets a message
+                        //But handle_action sets message.
+                        //We need to know if message changed.
+                        //Let's just update status_time in handle_action whenever we set status_message.
+                        //But handle_action is in state.rs.
+                        //We can't easily hook it here.
+                        //But we added status_time to state.
+                        //So we need to update status_time when setting status_message in state.rs.
                         state.handle_action(action);
                         if state.should_quit {
                             break;

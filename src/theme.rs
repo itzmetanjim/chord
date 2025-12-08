@@ -17,12 +17,13 @@ pub struct Theme {
 }
 
 pub const DARK_THEME: Theme = Theme {
-    bg: Color::Rgb(46, 52, 64), // Dark slight bluey grey rgba(46, 52, 64,1)
+    bg: Color::Rgb(46, 52, 64), //Dark slight bluey grey rgba(46, 52, 64,1)
     fg: Color::White,
     selection_bg: Color::Blue,
     selection_fg: Color::White,
-    status_bar_hbg: Color::Rgb(129, 161, 193), // highlight, rgba(129, 161, 193,1)
-    status_bar_shbg: Color::Rgb(67, 76, 94), // sub highligh, rgba(67, 76, 94,1)
+ //status_bar_hbg: Color::Rgb(213, 110, 8), //highlight, rgba(129, 161, 193,1)
+    status_bar_hbg: Color::Rgb(129, 161, 193), //highlight, rgba(129, 161, 193,1)
+    status_bar_shbg: Color::Rgb(67, 76, 94), //sub highligh, rgba(67, 76, 94,1)
     status_bar_bg: Color::Rgb(59,66,82), //
     status_bar_fg: Color::White,
     line_number_fg: Color::DarkGray,

@@ -5,6 +5,12 @@ use crate::actions::{Action, Direction, Motion, TextObject, SelectionScope};
 use crate::highlight::HighlightManager;
 use arboard::Clipboard;
 use std::time::{Duration, Instant};
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtyPair};
+use ratatui::style::Color;
+use vte::Parser as VteParser;
+use std::fs;
 
 pub(crate) const TAB_WIDTH: usize = 4;
 
@@ -29,6 +35,9 @@ pub enum PromptType {
     Replace,
     FindForReplace,
     Command,
+    NewFile,
+    NewFolder,
+    ContextMenu,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +50,32 @@ pub enum InputContext {
     SurroundTag,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextLocation {
+    Explorer,
+    OpenDialog,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextSelection {
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub location: ContextLocation,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuItem {
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub action: Action,
+}
+
+#[derive(Debug, Clone)]
+pub struct FsClipboard {
+    pub paths: Vec<std::path::PathBuf>,
+    pub cut: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotKind {
     InsertChar,
@@ -48,6 +83,21 @@ enum SnapshotKind {
     Delete,
     Replace,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerEntry {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub depth: usize,
+    pub expanded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelDrag {
+    Explorer,
+    Terminal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +115,18 @@ pub enum EditorMode {
     WaitingForInput {
         context: InputContext,
     },
+    InlineInput {
+        input_type: InlineInputType,
+        input: String,
+        cursor_idx: usize,
+        base_path: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineInputType {
+    NewFile,
+    NewFolder,
 }
 
 pub struct EditorState {
@@ -73,7 +135,7 @@ pub struct EditorState {
     pub main_cursor_idx: usize,
     pub status_message: String,
     pub status_time: Instant,
-    pub input_status_message: String, // For "Count: ...", "Surround: ..."
+    pub input_status_message: String, //For "Count: ...", "Surround: ..."
     pub parser: Parser,
     parser_ready: bool,
     pub highlight: HighlightManager,
@@ -106,6 +168,442 @@ pub struct EditorState {
     last_snapshot_kind: Option<SnapshotKind>,
     tree_dirty: bool,
     last_tree_update: Instant,
+    //Panel state
+    pub show_file_explorer: bool,
+    pub show_terminal: bool,
+    pub terminal_focused: bool,
+    pub explorer_width: u16,
+    pub terminal_height: u16,
+    pub dragging_panel: Option<PanelDrag>,
+    pub explorer_entries: Vec<ExplorerEntry>,
+    pub explorer_selected: usize,
+    pub explorer_scroll: usize,
+    pub explorer_root: std::path::PathBuf,
+    pub fs_clipboard: Option<FsClipboard>,
+    pub context_selection: Option<ContextSelection>,
+    pub context_menu_pos: Option<(u16, u16)>,
+    pub context_menu_selected: Option<usize>,
+    pub inline_input_at_index: Option<usize>,
+    //Terminal tabs support
+    pub terminal_tabs: Vec<TerminalTab>,
+    pub terminal_ptys: Vec<Option<TerminalPty>>,
+    pub terminal_active_tab: usize,
+}
+
+pub struct TerminalTab {
+    pub title: String,
+    pub buffer: Arc<Mutex<Vec<u8>>>,
+    pub parsed_offset: usize,
+    pub screen: TerminalScreen,
+    pub cwd: std::path::PathBuf,
+    pub parser: VteParser,
+}
+
+//Separate struct to hold PTY resources (not Clone)
+pub struct TerminalPty {
+    pub pair: PtyPair,
+    pub writer: Box<dyn Write + Send>,
+    pub reader_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TermCell {
+    pub ch: char,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TerminalScreen {
+    pub width: u16,
+    pub height: u16,
+    pub cells: Vec<TermCell>,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    saved_x: u16,
+    saved_y: u16,
+    pub fg: Color,
+    pub bg: Color,
+    pub bold: bool,
+}
+
+impl TerminalScreen {
+    pub fn new(width: u16, height: u16) -> Self {
+        let mut s = Self {
+            width: width.max(1),
+            height: height.max(1),
+            cells: Vec::new(),
+            cursor_x: 0,
+            cursor_y: 0,
+            saved_x: 0,
+            saved_y: 0,
+            fg: Color::White,
+            bg: Color::Rgb(30, 30, 30),
+            bold: false,
+        };
+        s.resize(width, height);
+        s
+    }
+
+    pub fn resize(&mut self, width: u16, height: u16) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        let fg = self.fg;
+        let bg = self.bg;
+        self.cells = vec![TermCell { ch: ' ', fg, bg, bold: false }; (self.width as usize) * (self.height as usize)];
+        self.cursor_x = self.cursor_x.min(self.width.saturating_sub(1));
+        self.cursor_y = self.cursor_y.min(self.height.saturating_sub(1));
+    }
+
+    fn clear_all(&mut self) {
+        let fg = self.fg;
+        let bg = self.bg;
+        for cell in &mut self.cells {
+            *cell = TermCell { ch: ' ', fg, bg, bold: false };
+        }
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+    }
+
+    fn clear_line_from(&mut self, start_col: u16) {
+        let y = self.cursor_y.min(self.height.saturating_sub(1));
+        let fg = self.fg;
+        let bg = self.bg;
+        for x in start_col..self.width {
+            if let Some(cell) = self.cell_mut(x, y) {
+                *cell = TermCell { ch: ' ', fg, bg, bold: false };
+            }
+        }
+    }
+
+    fn scroll_up(&mut self, lines: u16) {
+        let lines = lines.min(self.height);
+        if lines == 0 { return; }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        self.cells.rotate_left(lines as usize * w);
+        //Clear the newly freed lines at bottom
+        let fg = self.fg;
+        let bg = self.bg;
+        let start = (h - lines as usize) * w;
+        for cell in &mut self.cells[start..] {
+            *cell = TermCell { ch: ' ', fg, bg, bold: false };
+        }
+    }
+
+    fn put_char(&mut self, c: char) {
+        let x = self.cursor_x.min(self.width.saturating_sub(1));
+        let y = self.cursor_y.min(self.height.saturating_sub(1));
+        let fg = self.fg;
+        let bg = self.bg;
+        let bold = self.bold;
+        if let Some(cell) = self.cell_mut(x, y) {
+            *cell = TermCell { ch: c, fg, bg, bold };
+        }
+        self.cursor_x = self.cursor_x.saturating_add(1);
+        if self.cursor_x >= self.width {
+            self.cursor_x = 0;
+            self.cursor_y = self.cursor_y.saturating_add(1);
+        }
+        if self.cursor_y >= self.height {
+            self.scroll_up(1);
+            self.cursor_y = self.height.saturating_sub(1);
+        }
+    }
+
+    fn newline(&mut self) {
+        self.cursor_x = 0;
+        self.cursor_y = self.cursor_y.saturating_add(1);
+        if self.cursor_y >= self.height {
+            self.scroll_up(1);
+            self.cursor_y = self.height.saturating_sub(1);
+        }
+    }
+
+    fn carriage_return(&mut self) {
+        self.cursor_x = 0;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor_x > 0 {
+            self.cursor_x -= 1;
+        }
+    }
+
+    fn cell_mut(&mut self, x: u16, y: u16) -> Option<&mut TermCell> {
+        let idx = y as usize * self.width as usize + x as usize;
+        self.cells.get_mut(idx)
+    }
+
+    pub fn as_lines(&self) -> Vec<Vec<TermCell>> {
+        self.cells
+            .chunks(self.width as usize)
+            .map(|chunk| chunk.to_vec())
+            .collect()
+    }
+}
+
+struct TerminalPerform<'a> {
+    screen: &'a mut TerminalScreen,
+}
+
+fn param_val(params: &vte::Params, idx: usize, default: u16) -> u16 {
+    params
+        .iter()
+        .nth(idx)
+    .and_then(|p| p.iter().next())
+    .map(|v| *v as u16)
+        .unwrap_or(default)
+}
+
+impl<'a> vte::Perform for TerminalPerform<'a> {
+    fn print(&mut self, c: char) {
+        self.screen.put_char(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            b'\n' | b'\x0b' | b'\x0c' => self.screen.newline(),
+            b'\r' => self.screen.carriage_return(),
+            b'\x08' => self.screen.backspace(),
+            b'\t' => {
+                let next_tab = ((self.screen.cursor_x / 8) + 1) * 8;
+                self.screen.cursor_x = next_tab.min(self.screen.width.saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
+        let p = |idx: usize, default: u16| -> u16 { param_val(params, idx, default) };
+        match action {
+            'A' => { //CUU
+                let n = p(0, 1);
+                self.screen.cursor_y = self.screen.cursor_y.saturating_sub(n);
+            }
+            'B' => { //CUD
+                let n = p(0, 1);
+                self.screen.cursor_y = (self.screen.cursor_y + n).min(self.screen.height.saturating_sub(1));
+            }
+            'C' => { //CUF
+                let n = p(0, 1);
+                self.screen.cursor_x = (self.screen.cursor_x + n).min(self.screen.width.saturating_sub(1));
+            }
+            'D' => { //CUB
+                let n = p(0, 1);
+                self.screen.cursor_x = self.screen.cursor_x.saturating_sub(n);
+            }
+            'H' | 'f' => { //CUP
+                let row = p(0, 1).saturating_sub(1);
+                let col = p(1, 1).saturating_sub(1);
+                self.screen.cursor_y = row.min(self.screen.height.saturating_sub(1));
+                self.screen.cursor_x = col.min(self.screen.width.saturating_sub(1));
+            }
+            'J' => { //ED
+                match p(0, 0) {
+                    0 => { //clear from cursor to end
+                        let fg = self.screen.fg;
+                        let bg = self.screen.bg;
+                        //clear current line from cursor
+                        let y = self.screen.cursor_y;
+                        let x = self.screen.cursor_x;
+                        for yy in y..self.screen.height {
+                            let start = if yy == y { x } else { 0 };
+                            for xx in start..self.screen.width {
+                                if let Some(cell) = self.screen.cell_mut(xx, yy) {
+                                    *cell = TermCell { ch: ' ', fg, bg, bold: false };
+                                }
+                            }
+                        }
+                    }
+                    1 => { //clear from start to cursor
+                        let fg = self.screen.fg;
+                        let bg = self.screen.bg;
+                        for yy in 0..=self.screen.cursor_y {
+                            let end = if yy == self.screen.cursor_y { self.screen.cursor_x } else { self.screen.width };
+                            for xx in 0..end {
+                                if let Some(cell) = self.screen.cell_mut(xx, yy) {
+                                    *cell = TermCell { ch: ' ', fg, bg, bold: false };
+                                }
+                            }
+                        }
+                    }
+                    2 => self.screen.clear_all(),
+                    _ => {}
+                }
+            }
+            'K' => { //EL
+                match p(0, 0) {
+                    0 => self.screen.clear_line_from(self.screen.cursor_x),
+                    1 => {
+                        let y = self.screen.cursor_y;
+                        let fg = self.screen.fg;
+                        let bg = self.screen.bg;
+                        for xx in 0..=self.screen.cursor_x {
+                            if let Some(cell) = self.screen.cell_mut(xx, y) {
+                                *cell = TermCell { ch: ' ', fg, bg, bold: false };
+                            }
+                        }
+                    }
+                    2 => {
+                        let y = self.screen.cursor_y;
+                        let fg = self.screen.fg;
+                        let bg = self.screen.bg;
+                        for xx in 0..self.screen.width {
+                            if let Some(cell) = self.screen.cell_mut(xx, y) {
+                                *cell = TermCell { ch: ' ', fg, bg, bold: false };
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            'm' => {
+                apply_sgr_screen(&mut self.screen, params);
+            }
+            'S' => { //SU scroll up
+                let n = p(0, 1);
+                self.screen.scroll_up(n);
+            }
+            'T' => { //SD scroll down (not fully supported, treat as no-op)
+                //For simplicity, ignore
+                let _ = p(0, 1);
+            }
+            's' => { //save cursor
+                self.screen.saved_x = self.screen.cursor_x;
+                self.screen.saved_y = self.screen.cursor_y;
+            }
+            'u' => { //restore cursor
+                self.screen.cursor_x = self.screen.saved_x.min(self.screen.width.saturating_sub(1));
+                self.screen.cursor_y = self.screen.saved_y.min(self.screen.height.saturating_sub(1));
+            }
+            _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
+        match byte {
+            b'7' => { //save cursor
+                self.screen.saved_x = self.screen.cursor_x;
+                self.screen.saved_y = self.screen.cursor_y;
+            }
+            b'8' => { //restore cursor
+                self.screen.cursor_x = self.screen.saved_x.min(self.screen.width.saturating_sub(1));
+                self.screen.cursor_y = self.screen.saved_y.min(self.screen.height.saturating_sub(1));
+            }
+            b'D' => { //IND index (move down)
+                self.screen.cursor_y = self.screen.cursor_y.saturating_add(1);
+                if self.screen.cursor_y >= self.screen.height {
+                    self.screen.scroll_up(1);
+                    self.screen.cursor_y = self.screen.height.saturating_sub(1);
+                }
+            }
+            b'E' => { //NEL next line
+                self.screen.cursor_x = 0;
+                self.screen.cursor_y = self.screen.cursor_y.saturating_add(1);
+                if self.screen.cursor_y >= self.screen.height {
+                    self.screen.scroll_up(1);
+                    self.screen.cursor_y = self.screen.height.saturating_sub(1);
+                }
+            }
+            b'M' => { //RI reverse index
+                if self.screen.cursor_y > 0 {
+                    self.screen.cursor_y -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+        //Ignore OSC (e.g., title setting). Already filtered in UI, but safe to ignore here.
+    }
+}
+
+fn apply_sgr_screen(screen: &mut TerminalScreen, params: &vte::Params) {
+    if params.is_empty() {
+        screen.fg = Color::White;
+        screen.bg = Color::Rgb(30, 30, 30);
+        screen.bold = false;
+        return;
+    }
+
+    let mut iter = params.iter().flat_map(|p| p.iter()).copied();
+    while let Some(raw) = iter.next() {
+        let code = raw as i32;
+        match code {
+            0 => {
+                screen.fg = Color::White;
+                screen.bg = Color::Rgb(30, 30, 30);
+                screen.bold = false;
+            }
+            1 => screen.bold = true,
+            22 => screen.bold = false,
+            30..=37 => screen.fg = basic_color(code - 30),
+            90..=97 => screen.fg = bright_color(code - 90),
+            39 => screen.fg = Color::White,
+            40..=47 => screen.bg = basic_color(code - 40),
+            100..=107 => screen.bg = bright_color(code - 100),
+            49 => screen.bg = Color::Rgb(30, 30, 30),
+            38 => {
+                //extended fg
+                if let Some(mode_raw) = iter.next() {
+                    let mode = mode_raw as i32;
+                    if mode == 5 {
+                        if let Some(idx) = iter.next() {
+                            screen.fg = Color::Indexed(idx as u8);
+                        }
+                    } else if mode == 2 {
+                        if let (Some(r), Some(g), Some(b)) = (iter.next(), iter.next(), iter.next()) {
+                            screen.fg = Color::Rgb(r as u8, g as u8, b as u8);
+                        }
+                    }
+                }
+            }
+            48 => {
+                if let Some(mode_raw) = iter.next() {
+                    let mode = mode_raw as i32;
+                    if mode == 5 {
+                        if let Some(idx) = iter.next() {
+                            screen.bg = Color::Indexed(idx as u8);
+                        }
+                    } else if mode == 2 {
+                        if let (Some(r), Some(g), Some(b)) = (iter.next(), iter.next(), iter.next()) {
+                            screen.bg = Color::Rgb(r as u8, g as u8, b as u8);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn basic_color(idx: i32) -> Color {
+    match idx {
+        0 => Color::Black,
+        1 => Color::Red,
+        2 => Color::Green,
+        3 => Color::Yellow,
+        4 => Color::Blue,
+        5 => Color::Magenta,
+        6 => Color::Cyan,
+        _ => Color::White,
+    }
+}
+
+fn bright_color(idx: i32) -> Color {
+    match idx {
+        0 => Color::DarkGray,
+        1 => Color::Red,
+        2 => Color::Green,
+        3 => Color::Yellow,
+        4 => Color::Blue,
+        5 => Color::Magenta,
+        6 => Color::Cyan,
+        _ => Color::White,
+    }
 }
 
 fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Option<Tree> {
@@ -154,6 +652,12 @@ impl EditorState {
         };
         
         let clipboard = Clipboard::new().ok();
+        
+        let explorer_root = if let Some(ref path) = actual_path {
+            path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        };
 
         Ok(Self {
             buffer,
@@ -194,6 +698,32 @@ impl EditorState {
             last_snapshot_kind: None,
             tree_dirty: false,
             last_tree_update: Instant::now(),
+            //Panel state
+            show_file_explorer: false,
+            show_terminal: false,
+            terminal_focused: false,
+            explorer_width: 30,
+            terminal_height: 12,
+            dragging_panel: None,
+            explorer_entries: Vec::new(),
+            explorer_selected: 0,
+            explorer_scroll: 0,
+            explorer_root: explorer_root.clone(),
+            fs_clipboard: None,
+            context_selection: None,
+            context_menu_pos: None,
+            context_menu_selected: None,
+            inline_input_at_index: None,
+            terminal_tabs: vec![TerminalTab {
+                title: "bash".to_string(),
+                buffer: Arc::new(Mutex::new(Vec::new())),
+                parsed_offset: 0,
+                screen: TerminalScreen::new(80, 24),
+                cwd: explorer_root,
+                parser: VteParser::new(),
+            }],
+            terminal_ptys: vec![None],
+            terminal_active_tab: 0,
         })
     }
 
@@ -364,16 +894,21 @@ impl EditorState {
     }
 
     pub fn handle_action(&mut self, action: Action) {
+        if matches!(self.mode, EditorMode::InlineInput { .. }) {
+            self.handle_inline_input_action(action);
+            return;
+        }
+        
         if matches!(self.mode, EditorMode::Prompt { .. }) {
             self.handle_prompt_action(action);
             return;
         }
         
         if let EditorMode::WaitingForInput { context } = &self.mode {
-            // Handle input for waiting mode
+            //Handle input for waiting mode
             if let Action::InsertChar(c) = action {
                 let context = context.clone();
-                // Don't reset mode yet if we need more input
+                //Don't reset mode yet if we need more input
                 match context {
                     InputContext::FindChar(dir) => {
                         self.mode = EditorMode::Normal;
@@ -430,7 +965,7 @@ impl EditorState {
                      return;
                  }
             }
-            // Ignore other actions while waiting
+            //Ignore other actions while waiting
             return;
         }
 
@@ -469,7 +1004,7 @@ impl EditorState {
             }
         }
 
-        // Handle Count Mode Input via quick shortcuts
+        //Handle Count Mode Input via quick shortcuts
         if let Action::Debug(ref msg) = action {
             if msg.starts_with("QuickCount ") {
                 let digit = msg.trim_start_matches("QuickCount ");
@@ -559,8 +1094,8 @@ impl EditorState {
             .and_then(|p| p.extension())
             .and_then(|e| e.to_str());
         
-        // Always clear the old tree when switching languages to prevent
-        // tree-sitter from using incompatible tree data
+        //Always clear the old tree when switching languages to prevent
+        //tree-sitter from using incompatible tree data
         self.tree = None;
         
         if let Some(language) = self.highlight.set_language_for_extension(ext) {
@@ -803,7 +1338,7 @@ impl EditorState {
             Action::Open => {
                 if self.pending_open_path.is_some() && self.status_message.contains("Unsaved changes") {
                     if let Some(path) = self.pending_open_path.take() {
-                        if let Err(e) = self.open(path) {
+                        if let Err(e) = self.open_with_root(path, true) {
                             self.set_status_message(format!("Error opening: {}", e));
                         } else {
                             self.set_status_message("Opened!".to_string());
@@ -813,6 +1348,16 @@ impl EditorState {
                     self.enter_prompt(PromptType::Open);
                 }
             }
+            Action::NewFile => self.start_inline_new_file(None),
+            Action::NewFolder => self.start_inline_new_folder(None),
+            Action::DeleteSelection => self.delete_selection(),
+            Action::CopyPath => self.copy_path_selection(),
+            Action::CopySelection => self.copy_selection(false),
+            Action::CutSelection => self.copy_selection(true),
+            Action::PasteSelection => self.paste_selection(),
+            Action::OpenInExternal => self.open_in_external(),
+            Action::ExplorerReload => self.explorer_reload(),
+            Action::ExplorerCollapse => self.explorer_collapse_all(),
             Action::Help => self.set_status_message("Help: C-q Quit, C-s Save, C-o Open, C-S-s SaveAs".to_string()),
             Action::Redraw => { /* Just triggers redraw in main loop */ },
             Action::PromptCancel | Action::PromptExit => { /* handled inside prompt mode */ },
@@ -838,7 +1383,7 @@ impl EditorState {
             }
             Action::ClearSelection => {
                 if self.cursors.len() > 1 {
-                    // Reset to main cursor only
+                    //Reset to main cursor only
                     let mut main = self.cursors[self.main_cursor_idx].clone();
                     main.anchor = None;
                     self.cursors = vec![main];
@@ -898,7 +1443,7 @@ impl EditorState {
             Action::LeapSelect => self.status_message = "Leap Select (Not Implemented)".to_string(),
             
             Action::OpenFind => {
-                // Populate find_query from selection
+                //Populate find_query from selection
                 let cursor = &self.cursors[self.main_cursor_idx];
                 if let Some(anchor) = cursor.anchor {
                     let start = anchor.min(cursor.head);
@@ -913,7 +1458,7 @@ impl EditorState {
                 self.enter_prompt(PromptType::Find);
             }
             Action::OpenReplace => {
-                // Populate find_query from selection
+                //Populate find_query from selection
                 let cursor = &self.cursors[self.main_cursor_idx];
                 if let Some(anchor) = cursor.anchor {
                     let start = anchor.min(cursor.head);
@@ -929,13 +1474,13 @@ impl EditorState {
             }
             Action::RepeatFind => self.find_next(false),
             Action::RepeatFindReverse => self.find_next(true),
-            Action::ToggleFileExplorer => self.set_status_message("Toggle File Explorer (Not Implemented)".to_string()),
-            Action::ToggleTerminal => self.set_status_message("Toggle Terminal (Not Implemented)".to_string()),
+            Action::ToggleFileExplorer => self.toggle_file_explorer(),
+            Action::ToggleTerminal => self.toggle_terminal(),
 
             Action::Debug(msg) => {
                 if msg == "OpenReplacePrompt" {
-                    // Switch to Replace input focus
-                    // Save current input to find_query if we are coming from FindForReplace
+                    //Switch to Replace input focus
+                    //Save current input to find_query if we are coming from FindForReplace
                     if let EditorMode::Prompt { ref prompt_type, ref input, .. } = self.mode {
                         if *prompt_type == PromptType::FindForReplace {
                             self.find_query = input.clone();
@@ -948,8 +1493,8 @@ impl EditorState {
                         *cursor_idx = input.len();
                     }
                 } else if msg == "OpenFindInReplacePrompt" {
-                    // Switch to Find input focus within Replace UI
-                    // Save current input to replace_query if we are coming from Replace
+                    //Switch to Find input focus within Replace UI
+                    //Save current input to replace_query if we are coming from Replace
                     if let EditorMode::Prompt { ref prompt_type, ref input, .. } = self.mode {
                         if *prompt_type == PromptType::Replace {
                             self.replace_query = input.clone();
@@ -962,7 +1507,7 @@ impl EditorState {
                         *cursor_idx = input.len();
                     }
                 } else if msg == "ReplaceAll" {
-                    // Update replace_query if currently in Replace mode
+                    //Update replace_query if currently in Replace mode
                     if let EditorMode::Prompt { ref prompt_type, ref input, .. } = self.mode {
                         if *prompt_type == PromptType::Replace {
                             self.replace_query = input.clone();
@@ -970,7 +1515,7 @@ impl EditorState {
                     }
                     self.replace_all();
                 } else if msg == "ReplaceCurrent" {
-                    // Update replace_query if currently in Replace mode
+                    //Update replace_query if currently in Replace mode
                     if let EditorMode::Prompt { ref prompt_type, ref input, .. } = self.mode {
                         if *prompt_type == PromptType::Replace {
                             self.replace_query = input.clone();
@@ -986,9 +1531,18 @@ impl EditorState {
         }
     }
 
-    // ... (Prompt methods omitted for brevity, will include them) ...
-    fn enter_prompt(&mut self, prompt_type: PromptType) {
-        let base_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    //... (Prompt methods omitted for brevity, will include them) ...
+    pub fn enter_prompt(&mut self, prompt_type: PromptType) {
+        self.enter_prompt_with_base(prompt_type, None);
+    }
+
+    pub fn enter_prompt_with_base(&mut self, prompt_type: PromptType, base_override: Option<std::path::PathBuf>) {
+        let base_dir = base_override.unwrap_or_else(|| match prompt_type {
+            PromptType::SaveAs => self.file_path.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| self.explorer_root.clone()),
+            PromptType::Open => self.explorer_root.clone(),
+            PromptType::NewFile | PromptType::NewFolder => self.explorer_root.clone(),
+            _ => std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        });
         let input = match prompt_type {
             PromptType::SaveAs => {
                  if let Some(ref path) = self.file_path {
@@ -1043,7 +1597,7 @@ impl EditorState {
     }
 
     fn update_prompt_completions(&mut self) {
-        // Extract needed data first to avoid borrow checker conflicts
+        //Extract needed data first to avoid borrow checker conflicts
         let (input, prompt_type, base_dir) = if let EditorMode::Prompt { ref input, ref prompt_type, ref base_dir, .. } = self.mode {
             (input.clone(), prompt_type.clone(), base_dir.clone())
         } else {
@@ -1068,14 +1622,14 @@ impl EditorState {
             return;
         }
 
-        if prompt_type == PromptType::Find || prompt_type == PromptType::Replace || prompt_type == PromptType::FindForReplace {
+        if prompt_type == PromptType::Find || prompt_type == PromptType::Replace || prompt_type == PromptType::FindForReplace || prompt_type == PromptType::NewFile || prompt_type == PromptType::NewFolder || prompt_type == PromptType::ContextMenu {
             if let EditorMode::Prompt { completion_options, .. } = &mut self.mode {
                 completion_options.clear();
             }
             return;
         }
 
-        // File completion for Open/SaveAs
+        //File completion for Open/SaveAs
         let expanded_input = if input.starts_with("~") {
             if let Ok(home) = std::env::var("HOME") {
                 input.replacen("~", &home, 1)
@@ -1182,12 +1736,12 @@ impl EditorState {
                          self.find_query = input.clone();
                          self.on_find_settings_changed();
                          self.find_next(false);
-                         // finished = true; // Keep open
+                         //finished = true; //Keep open
                      } else if *prompt_type == PromptType::FindForReplace {
                          self.find_query = input.clone();
                          self.on_find_settings_changed();
                          self.find_next(false);
-                         // finished = true; // Keep open
+                         //finished = true; //Keep open
                      } else if *prompt_type == PromptType::Replace {
                          self.replace_query = input.clone();
                          self.replace_current();
@@ -1227,7 +1781,7 @@ impl EditorState {
                              update_completions = true;
                          } else {
                              finished = true;
-                             // Expand ~ before joining
+                             //Expand ~ before joining
                              let expanded_input = if new_input.starts_with("~") {
                                  if let Ok(home) = std::env::var("HOME") {
                                      new_input.replacen("~", &home, 1)
@@ -1257,7 +1811,7 @@ impl EditorState {
                  }
                  Action::Debug(msg) => match msg.as_str() {
                     "OpenReplacePrompt" => {
-                        // Switch to Replace input focus
+                        //Switch to Replace input focus
                         self.find_query = input.clone();
                         self.on_find_settings_changed();
                         *prompt_type = PromptType::Replace;
@@ -1265,7 +1819,7 @@ impl EditorState {
                         *cursor_idx = input.len();
                     }
                     "OpenFindInReplacePrompt" => {
-                        // Switch to Find input focus within Replace UI
+                        //Switch to Find input focus within Replace UI
                         self.replace_query = input.clone();
                         *prompt_type = PromptType::FindForReplace;
                         *input = self.find_query.clone();
@@ -1321,6 +1875,91 @@ impl EditorState {
         }
     }
 
+    fn handle_inline_input_action(&mut self, action: Action) {
+        let mut finished = false;
+        
+        if let EditorMode::InlineInput { ref mut input, ref mut cursor_idx, ref input_type, ref base_path } = self.mode {
+            match action {
+                Action::InsertChar(c) => {
+                    input.insert(*cursor_idx, c);
+                    *cursor_idx += c.len_utf8();
+                }
+                Action::Delete(Motion::Char, Direction::Backward) => {
+                    if *cursor_idx > 0 {
+                        let idx = *cursor_idx;
+                        let prev_idx = input[..idx].chars().next_back().map(|c| idx - c.len_utf8()).unwrap_or(0);
+                        input.remove(prev_idx);
+                        *cursor_idx = prev_idx;
+                    }
+                }
+                Action::Delete(Motion::Char, Direction::Forward) => {
+                    if *cursor_idx < input.len() {
+                        input.remove(*cursor_idx);
+                    }
+                }
+                Action::Move(Motion::Char, Direction::Left) => {
+                    if *cursor_idx > 0 {
+                        let idx = *cursor_idx;
+                        *cursor_idx = input[..idx].chars().next_back().map(|c| idx - c.len_utf8()).unwrap_or(0);
+                    }
+                }
+                Action::Move(Motion::Char, Direction::Right) => {
+                    if *cursor_idx < input.len() {
+                        let idx = *cursor_idx;
+                        *cursor_idx = input[idx..].chars().next().map(|c| idx + c.len_utf8()).unwrap_or(input.len());
+                    }
+                }
+                Action::Move(Motion::Line, Direction::Backward) => {
+                    *cursor_idx = 0;
+                }
+                Action::Move(Motion::Line, Direction::Forward) => {
+                    *cursor_idx = input.len();
+                }
+                Action::InsertNewline | Action::Quit => {
+                    if !input.is_empty() && action == Action::InsertNewline {
+                        //Clone data needed after mode exit
+                        let full_path = base_path.join(&input);
+                        let is_file = *input_type == InlineInputType::NewFile;
+                        let result = match input_type {
+                            InlineInputType::NewFile => self.create_file_at(full_path.clone()),
+                            InlineInputType::NewFolder => self.create_folder_at(full_path.clone()),
+                        };
+                        
+                        finished = true;
+                        //Exit mode before doing other operations
+                        self.mode = EditorMode::Normal;
+                        self.inline_input_at_index = None;
+                        
+                        match result {
+                            Ok(_) => {
+                                self.status_message = format!("{} created", if is_file { "File" } else { "Folder" });
+                                self.refresh_explorer();
+                                //Open the file if it was a file
+                                if is_file {
+                                    let _ = self.open_with_root(full_path, false);
+                                }
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Error: {}", e);
+                            }
+                        }
+                        return;
+                    }
+                    finished = true;
+                }
+                Action::ClearSelection => {
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        
+        if finished {
+            self.mode = EditorMode::Normal;
+            self.inline_input_at_index = None;
+        }
+    }
+
     fn finish_prompt(&mut self, prompt_type: &PromptType, path: std::path::PathBuf) {
         match prompt_type {
              PromptType::SaveAs => {
@@ -1337,14 +1976,30 @@ impl EditorState {
              PromptType::Open => {
                  if self.modified {
                       self.status_message = "Unsaved changes! Press C-q (or C-o) again to override or C-s to save".to_string();
-                      self.status_timer = 300; // Show for ~5 seconds
+                      self.status_timer = 300; //Show for ~5 seconds
                       self.pending_open_path = Some(path);
                  } else {
-                     if let Err(e) = self.open(path) {
+                     if let Err(e) = self.open_with_root(path, true) {
                          self.status_message = format!("Error opening: {}", e);
                      } else {
                          self.status_message = "Opened!".to_string();
                      }
+                 }
+             }
+             PromptType::NewFile => {
+                 if let Err(e) = self.create_file_at(path) {
+                     self.status_message = format!("Error creating file: {}", e);
+                 } else {
+                     self.status_message = "File created".to_string();
+                     self.refresh_explorer();
+                 }
+             }
+             PromptType::NewFolder => {
+                 if let Err(e) = self.create_folder_at(path) {
+                     self.status_message = format!("Error creating folder: {}", e);
+                 } else {
+                     self.status_message = "Folder created".to_string();
+                     self.refresh_explorer();
                  }
              }
              _ => {}
@@ -1375,9 +2030,260 @@ impl EditorState {
         dirs
     }
 
-    fn open(&mut self, path: std::path::PathBuf) -> anyhow::Result<()> {
+    fn create_folder_at(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&path)?;
+        Ok(())
+    }
+
+    fn create_file_at(&self, path: std::path::PathBuf) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::OpenOptions::new().create(true).write(true).append(true).open(&path)?;
+        Ok(())
+    }
+
+    pub fn start_inline_new_file(&mut self, at_index: Option<usize>) {
+        let base_path = if let Some(idx) = at_index {
+            if let Some(entry) = self.explorer_entries.get(idx) {
+                if entry.is_dir {
+                    entry.path.clone()
+                } else {
+                    entry.path.parent().unwrap_or(&self.explorer_root).to_path_buf()
+                }
+            } else {
+                self.explorer_root.clone()
+            }
+        } else {
+            self.explorer_root.clone()
+        };
+        
+        self.mode = EditorMode::InlineInput {
+            input_type: InlineInputType::NewFile,
+            input: String::new(),
+            cursor_idx: 0,
+            base_path,
+        };
+        self.inline_input_at_index = at_index;
+    }
+
+    pub fn start_inline_new_folder(&mut self, at_index: Option<usize>) {
+        let base_path = if let Some(idx) = at_index {
+            if let Some(entry) = self.explorer_entries.get(idx) {
+                if entry.is_dir {
+                    entry.path.clone()
+                } else {
+                    entry.path.parent().unwrap_or(&self.explorer_root).to_path_buf()
+                }
+            } else {
+                self.explorer_root.clone()
+            }
+        } else {
+            self.explorer_root.clone()
+        };
+        
+        self.mode = EditorMode::InlineInput {
+            input_type: InlineInputType::NewFolder,
+            input: String::new(),
+            cursor_idx: 0,
+            base_path,
+        };
+        self.inline_input_at_index = at_index;
+    }
+
+    pub fn context_menu_items(&self) -> Vec<ContextMenuItem> {
+        vec![
+            ContextMenuItem { label: "New File", icon: "\u{ea7f}", action: Action::NewFile },
+            ContextMenuItem { label: "New Folder", icon: "\u{ea80}", action: Action::NewFolder },
+            ContextMenuItem { label: "Reload", icon: "\u{f0453}", action: Action::ExplorerReload },
+            ContextMenuItem { label: "Collapse All", icon: "\u{f0aa7}", action: Action::ExplorerCollapse },
+            ContextMenuItem { label: "Delete", icon: "", action: Action::DeleteSelection },
+            ContextMenuItem { label: "Copy", icon: "", action: Action::CopySelection },
+            ContextMenuItem { label: "Cut", icon: "", action: Action::CutSelection },
+            ContextMenuItem { label: "Paste", icon: "", action: Action::PasteSelection },
+            ContextMenuItem { label: "Copy Path", icon: "", action: Action::CopyPath },
+            ContextMenuItem { label: "Open Externally", icon: "", action: Action::OpenInExternal },
+        ]
+    }
+
+    pub fn set_context_menu(&mut self, pos: (u16, u16), selection: ContextSelection) {
+        self.context_selection = Some(selection);
+        self.context_menu_pos = Some(pos);
+        self.context_menu_selected = Some(0);
+    }
+
+    pub fn clear_context_menu(&mut self) {
+        self.context_menu_pos = None;
+        self.context_menu_selected = None;
+    }
+
+    pub fn invoke_context_menu_action(&mut self, index: usize) {
+        let items = self.context_menu_items();
+        if let Some(item) = items.get(index) {
+            let at_index = if let Some(sel) = &self.context_selection {
+                //Find the index in explorer_entries that matches the selection
+                self.explorer_entries.iter().position(|e| e.path == sel.path)
+            } else {
+                None
+            };
+            
+            self.clear_context_menu();
+            match item.action {
+                Action::NewFile => {
+                    self.start_inline_new_file(at_index);
+                }
+                Action::NewFolder => {
+                    self.start_inline_new_folder(at_index);
+                }
+                Action::DeleteSelection => self.delete_selection(),
+                Action::CopySelection => self.copy_selection(false),
+                Action::CutSelection => self.copy_selection(true),
+                Action::PasteSelection => self.paste_selection(),
+                Action::CopyPath => self.copy_path_selection(),
+                Action::OpenInExternal => self.open_in_external(),
+                Action::ExplorerReload => self.explorer_reload(),
+                Action::ExplorerCollapse => self.explorer_collapse_all(),
+                _ => {}
+            }
+        }
+    }
+
+    fn context_target_dir(&self) -> std::path::PathBuf {
+        if let Some(sel) = &self.context_selection {
+            if sel.is_dir {
+                sel.path.clone()
+            } else {
+                sel.path.parent().unwrap_or(&self.explorer_root).to_path_buf()
+            }
+        } else {
+            self.explorer_root.clone()
+        }
+    }
+
+    fn delete_selection(&mut self) {
+        if let Some(sel) = self.context_selection.clone().or_else(|| self.current_explorer_selection()) {
+            let path = sel.path;
+            if let Err(e) = if sel.is_dir { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) } {
+                self.set_status_message(format!("Delete failed: {}", e));
+            } else {
+                self.set_status_message("Deleted".to_string());
+                self.refresh_explorer();
+            }
+        } else {
+            self.set_status_message("Nothing selected".to_string());
+        }
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        if let Some(sel) = self.context_selection.clone().or_else(|| self.current_explorer_selection()) {
+            self.fs_clipboard = Some(FsClipboard { paths: vec![sel.path], cut });
+            self.set_status_message(if cut { "Cut" } else { "Copied" }.to_string());
+        } else {
+            self.set_status_message("Nothing selected".to_string());
+        }
+    }
+
+    fn paste_selection(&mut self) {
+        let clipboard = match self.fs_clipboard.clone() {
+            Some(c) => c,
+            None => {
+                self.set_status_message("Clipboard empty".to_string());
+                return;
+            }
+        };
+
+        let target_dir = if let Some(sel) = self.context_selection.clone().or_else(|| self.current_explorer_selection()) {
+            if sel.is_dir { sel.path } else { sel.path.parent().unwrap_or(&self.explorer_root).to_path_buf() }
+        } else {
+            self.explorer_root.clone()
+        };
+
+        for path in clipboard.paths.iter() {
+            let file_name = match path.file_name() {
+                Some(n) => n,
+                None => continue,
+            };
+            let dest = target_dir.join(file_name);
+            if let Err(e) = if clipboard.cut {
+                std::fs::rename(path, &dest)
+            } else if path.is_dir() {
+                Self::copy_dir_recursive(path, &dest)
+            } else {
+                std::fs::copy(path, &dest).map(|_| ())
+            } {
+                self.set_status_message(format!("Paste failed: {}", e));
+                return;
+            }
+        }
+
+        if clipboard.cut {
+            self.fs_clipboard = None;
+        }
+        self.set_status_message("Pasted".to_string());
+        self.refresh_explorer();
+    }
+
+    fn copy_path_selection(&mut self) {
+        if let Some(sel) = self.context_selection.clone().or_else(|| self.current_explorer_selection()) {
+            let path_str = sel.path.to_string_lossy().to_string();
+            if let Some(clip) = &mut self.clipboard {
+                let _ = clip.set_text(path_str.clone());
+            }
+            self.internal_clipboard = path_str;
+            self.set_status_message("Path copied".to_string());
+        } else {
+            self.set_status_message("Nothing selected".to_string());
+        }
+    }
+
+    fn open_in_external(&mut self) {
+        if let Some(sel) = self.context_selection.clone().or_else(|| self.current_explorer_selection()) {
+            let path = sel.path;
+            let is_dir = sel.is_dir || path.is_dir();
+            let result = if cfg!(target_os = "windows") {
+                if is_dir {
+                    std::process::Command::new("explorer").arg(&path).status()
+                } else {
+                    std::process::Command::new("cmd").args(["/C", "start", "", path.to_string_lossy().as_ref()]).status()
+                }
+            } else {
+                std::process::Command::new("xdg-open").arg(&path).status()
+            };
+
+            match result {
+                Ok(status) if status.success() => self.set_status_message("Opened externally".to_string()),
+                Ok(status) => self.set_status_message(format!("External open failed: status {}", status)),
+                Err(e) => self.set_status_message(format!("External open error: {}", e)),
+            }
+        } else {
+            self.set_status_message("Nothing selected".to_string());
+        }
+    }
+
+    fn current_explorer_selection(&self) -> Option<ContextSelection> {
+        self.explorer_entries.get(self.explorer_selected).map(|e| ContextSelection {
+            path: e.path.clone(),
+            is_dir: e.is_dir,
+            location: ContextLocation::Explorer,
+        })
+    }
+
+    fn open_with_root(&mut self, path: std::path::PathBuf, change_root: bool) -> anyhow::Result<()> {
         let content = std::fs::read_to_string(&path)?;
         self.buffer = Rope::from_str(&content);
+        
+        //Update explorer root only when requested (C-o or CLI open)
+        if change_root {
+            if let Some(parent) = path.parent() {
+                self.explorer_root = parent.to_path_buf();
+                if self.show_file_explorer {
+                    self.refresh_explorer();
+                }
+            }
+        }
+        
         self.file_path = Some(path);
         self.configure_language_from_path();
         self.cursors = vec![Cursor::new(0)];
@@ -1389,6 +2295,22 @@ impl EditorState {
         Ok(())
     }
 
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        if !dst.exists() {
+            fs::create_dir_all(dst)?;
+        }
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let dest_path = dst.join(entry.file_name());
+            if file_type.is_dir() {
+                Self::copy_dir_recursive(&entry.path(), &dest_path)?;
+            } else {
+                fs::copy(entry.path(), dest_path)?;
+            }
+        }
+        Ok(())
+    }
     fn save(&mut self) -> anyhow::Result<()> {
         if let Some(ref path) = self.file_path {
             let content = self.buffer.to_string();
@@ -1457,12 +2379,12 @@ impl EditorState {
                     next_line_start + new_col
                 } else { pos }
             }
-            (Motion::Line, Direction::Backward) => { // Home
+            (Motion::Line, Direction::Backward) => { //Home
                 *preferred_col = None;
                 let line_idx = buffer.byte_to_line(pos);
                 let line_start = buffer.line_to_byte(line_idx);
                 
-                // Smart Home: If not at text start, go to text start. If at text start, go to line start.
+                //Smart Home: If not at text start, go to text start. If at text start, go to line start.
                 let line = buffer.line(line_idx);
                 let mut text_start_offset = 0;
                 for (i, c) in line.chars().enumerate() {
@@ -1472,7 +2394,7 @@ impl EditorState {
                     }
                     text_start_offset = i + 1;
                 }
-                // Adjust for byte offset
+                //Adjust for byte offset
                 let mut byte_offset = 0;
                 for (i, c) in line.chars().enumerate() {
                     if i == text_start_offset { break; }
@@ -1487,22 +2409,22 @@ impl EditorState {
                     text_start
                 }
             }
-            (Motion::Line, Direction::Forward) => { // End
+            (Motion::Line, Direction::Forward) => { //End
                 *preferred_col = None;
                 let line_idx = buffer.byte_to_line(pos);
                 let line_end = buffer.line_to_byte(line_idx + 1);
                 line_end.saturating_sub(1)
             }
-            (Motion::Page, Direction::Backward) => { // PageUp
+            (Motion::Page, Direction::Backward) => { //PageUp
                 let line_idx = buffer.byte_to_line(pos);
-                let target_line = line_idx.saturating_sub(20); // Approx page size
+                let target_line = line_idx.saturating_sub(20); //Approx page size
                 let target_line_start = buffer.line_to_byte(target_line);
                 let current_col = pos - buffer.line_to_byte(line_idx);
                 let target_line_len = buffer.line(target_line).len_bytes();
                 let new_col = current_col.min(target_line_len.saturating_sub(1));
                 target_line_start + new_col
             }
-            (Motion::Page, Direction::Forward) => { // PageDown
+            (Motion::Page, Direction::Forward) => { //PageDown
                 let line_idx = buffer.byte_to_line(pos);
                 let target_line = (line_idx + 20).min(buffer.len_lines().saturating_sub(1));
                 let target_line_start = buffer.line_to_byte(target_line);
@@ -1620,18 +2542,18 @@ impl EditorState {
     fn insert_char(&mut self, c: char) {
         self.prepare_snapshot(SnapshotKind::InsertChar);
         
-        // Sort cursors ascending to handle offsets correctly
+        //Sort cursors ascending to handle offsets correctly
         self.cursors.sort_by_key(|c| c.head);
         let mut accumulated_offset: isize = 0;
         
         for cursor in &mut self.cursors {
-            // Apply accumulated offset
+            //Apply accumulated offset
             cursor.head = (cursor.head as isize + accumulated_offset) as usize;
             if let Some(anchor) = cursor.anchor {
                 cursor.anchor = Some((anchor as isize + accumulated_offset) as usize);
             }
             
-            // Now perform action
+            //Now perform action
             let mut local_offset: isize = 0;
             
             if let Some(anchor) = cursor.anchor {
@@ -1646,7 +2568,7 @@ impl EditorState {
             }
             
             if c == '\n' {
-                // Auto-indent
+                //Auto-indent
                 let line_idx = self.buffer.byte_to_line(cursor.head);
                 let line = self.buffer.line(line_idx);
                 let indent: String = line.chars().take_while(|c| c.is_whitespace() && *c != '\n').collect();
@@ -1735,7 +2657,7 @@ impl EditorState {
                 cursor.anchor = None;
             }
             
-            // No selection, delete based on motion
+            //No selection, delete based on motion
             match (motion, direction) {
                 (Motion::Char, Direction::Backward) => {
                     if cursor.head > 0 {
@@ -1758,7 +2680,7 @@ impl EditorState {
                     let prev_char = self.buffer.char(prev_char_idx);
                     
                     let new_head = if prev_char.is_whitespace() {
-                        // Delete whitespace only
+                        //Delete whitespace only
                         while curr > 0 {
                             let p_idx = self.buffer.byte_to_char(curr) - 1;
                             let p = self.buffer.char(p_idx);
@@ -1767,7 +2689,7 @@ impl EditorState {
                         }
                         curr
                     } else {
-                        // Delete word (alphanumeric or other)
+                        //Delete word (alphanumeric or other)
                         let cat = if prev_char.is_alphanumeric() || prev_char == '_' { 2 } else { 1 };
                         while curr > 0 {
                             let p_idx = self.buffer.byte_to_char(curr) - 1;
@@ -1794,7 +2716,7 @@ impl EditorState {
                      let c = self.buffer.char(char_idx);
                      
                      let new_head = if c.is_whitespace() {
-                         // Delete whitespace
+                         //Delete whitespace
                          while curr < len {
                              let c_idx = self.buffer.byte_to_char(curr);
                              let ch = self.buffer.char(c_idx);
@@ -1803,7 +2725,7 @@ impl EditorState {
                          }
                          curr
                      } else {
-                         // Delete word
+                         //Delete word
                          let cat = if c.is_alphanumeric() || c == '_' { 2 } else { 1 };
                          while curr < len {
                              let c_idx = self.buffer.byte_to_char(curr);
@@ -1830,8 +2752,8 @@ impl EditorState {
     }
 
     fn merge_cursors(&mut self) {
-        // Simple merge: if cursors overlap or are identical, merge them.
-        // For now, just remove duplicates.
+        //Simple merge: if cursors overlap or are identical, merge them.
+        //For now, just remove duplicates.
         self.cursors.sort_by_key(|c| c.head);
         self.cursors.dedup_by(|a, b| a.head == b.head && a.anchor == b.anchor);
         if self.main_cursor_idx >= self.cursors.len() {
@@ -1865,7 +2787,7 @@ impl EditorState {
     }
 
     fn copy(&mut self) {
-        // Copy from main cursor
+        //Copy from main cursor
         let cursor = &self.cursors[self.main_cursor_idx];
         if let Some(anchor) = cursor.anchor {
             let start = anchor.min(cursor.head);
@@ -1883,7 +2805,7 @@ impl EditorState {
 
     fn cut(&mut self) {
         self.copy();
-        self.delete(Motion::Char, Direction::Backward); // Delete selection
+        self.delete(Motion::Char, Direction::Backward); //Delete selection
     }
 
     fn paste(&mut self) {
@@ -1925,12 +2847,12 @@ impl EditorState {
         self.last_tree_update = Instant::now();
     }
 
-    // Stubs for new actions
+    //Stubs for new actions
     fn block_select(&mut self, motion: Motion, direction: Direction) {
         match (motion, direction) {
             (Motion::Char, Direction::Right) | (Motion::Char, Direction::Left) | 
             (Motion::Word, Direction::Right) | (Motion::Word, Direction::Left) => {
-                 // Expand block horizontally
+                 //Expand block horizontally
                  for cursor in &mut self.cursors {
                      if cursor.anchor.is_none() {
                          cursor.anchor = Some(cursor.head);
@@ -1940,11 +2862,11 @@ impl EditorState {
                  self.merge_cursors();
             }
             (Motion::Line, Direction::Up) | (Motion::Line, Direction::Down) => {
-                // Vertical block select -> Add cursor
+                //Vertical block select -> Add cursor
                 self.add_cursor(motion, direction);
             }
             (Motion::Paragraph, Direction::Down) => {
-                // Add cursors to all lines in paragraph
+                //Add cursors to all lines in paragraph
                 let main_cursor = self.cursors[self.main_cursor_idx].clone();
                 let start_line = self.buffer.byte_to_line(main_cursor.head);
                 let mut curr_line = start_line + 1;
@@ -1953,9 +2875,9 @@ impl EditorState {
                     let line = self.buffer.line(curr_line);
                     if line.chars().all(|c| c.is_whitespace()) { break; }
                     
-                    // Add cursor at same column
+                    //Add cursor at same column
                     let mut new_cursor = main_cursor.clone();
-                    // Calculate target pos
+                    //Calculate target pos
                     let current_col = main_cursor.head - self.buffer.line_to_byte(start_line);
                     let target_line_start = self.buffer.line_to_byte(curr_line);
                     let target_line_len = line.len_bytes();
@@ -1969,7 +2891,7 @@ impl EditorState {
                 self.main_cursor_idx = self.cursors.len() - 1;
             }
             (Motion::Paragraph, Direction::Up) => {
-                 // Add cursors up
+                 //Add cursors up
                 let main_cursor = self.cursors[self.main_cursor_idx].clone();
                 let start_line = self.buffer.byte_to_line(main_cursor.head);
                 if start_line == 0 { return; }
@@ -1999,18 +2921,18 @@ impl EditorState {
     }
 
     fn add_cursor(&mut self, motion: Motion, direction: Direction) {
-        // Add cursor above/below main cursor
+        //Add cursor above/below main cursor
         let main_cursor = self.cursors[self.main_cursor_idx].clone();
         let mut new_cursor = main_cursor.clone();
         
         match motion {
             Motion::Line => {
-                // Same column
+                //Same column
                 new_cursor.head = Self::move_position(&self.buffer, new_cursor.head, Motion::Line, direction, &mut new_cursor.preferred_column);
             }
             Motion::Word => {
-                // Snap to word start
-                // First move line up/down
+                //Snap to word start
+                //First move line up/down
                 let line_idx = self.buffer.byte_to_line(new_cursor.head);
                 let target_line_idx = match direction {
                     Direction::Up => if line_idx > 0 { line_idx - 1 } else { line_idx },
@@ -2019,21 +2941,21 @@ impl EditorState {
                 };
                 
                 if target_line_idx != line_idx {
-                    // Find word start on target line closest to current column?
-                    // Or just first word?
-                    // "Snaps to Word Start on prev line"
-                    // Usually means finding the word start that is vertically aligned or closest.
-                    // Let's just use move_position logic but reset preferred column?
-                    // Actually, let's try to find a word start near the current column.
+                    //Find word start on target line closest to current column?
+                    //Or just first word?
+                    //"Snaps to Word Start on prev line"
+                    //Usually means finding the word start that is vertically aligned or closest.
+                    //Let's just use move_position logic but reset preferred column?
+                    //Actually, let's try to find a word start near the current column.
                     let target_line_start = self.buffer.line_to_byte(target_line_idx);
                     
-                    // Now find word start backward from there?
-                    // Or just use the position?
-                    // Let's use move_position(Line) then move to Word Start?
+                    //Now find word start backward from there?
+                    //Or just use the position?
+                    //Let's use move_position(Line) then move to Word Start?
                     let pos = Self::move_position(&self.buffer, new_cursor.head, Motion::Line, direction, &mut new_cursor.preferred_column);
                     
-                    // Now snap to word start
-                    // Check if we are at word start. If not, move backward to word start.
+                    //Now snap to word start
+                    //Check if we are at word start. If not, move backward to word start.
                     let mut curr = pos;
                     while curr > target_line_start {
                         let prev_char_idx = self.buffer.byte_to_char(curr) - 1;
@@ -2055,21 +2977,21 @@ impl EditorState {
     }
 
     fn select_next_occurrence(&mut self) {
-        // If no selection, select word under main cursor
+        //If no selection, select word under main cursor
         let main_cursor = self.cursors[self.main_cursor_idx].clone();
         let (start, end) = if let Some(anchor) = main_cursor.anchor {
             (anchor.min(main_cursor.head), anchor.max(main_cursor.head))
         } else {
-            // Select word under cursor
+            //Select word under cursor
             let mut start = main_cursor.head;
             let mut end = main_cursor.head;
-            // Expand start
+            //Expand start
             while start > 0 {
                 let prev = self.buffer.char(self.buffer.byte_to_char(start) - 1);
                 if !prev.is_alphanumeric() && prev != '_' { break; }
                 start -= prev.len_utf8();
             }
-            // Expand end
+            //Expand end
             while end < self.buffer.len_bytes() {
                 let next = self.buffer.char(self.buffer.byte_to_char(end));
                 if !next.is_alphanumeric() && next != '_' { break; }
@@ -2079,24 +3001,24 @@ impl EditorState {
             if start < end {
                 self.cursors[self.main_cursor_idx].anchor = Some(start);
                 self.cursors[self.main_cursor_idx].head = end;
-                return; // Just selected the word, don't find next yet
+                return; //Just selected the word, don't find next yet
             } else {
-                return; // Nothing to select
+                return; //Nothing to select
             }
         };
         
         let search_str = self.buffer.slice(start..end).to_string();
         if search_str.is_empty() { return; }
         
-        // Find next occurrence after the last cursor
+        //Find next occurrence after the last cursor
         let last_cursor = self.cursors.last().unwrap();
         let search_start = last_cursor.head.max(last_cursor.anchor.unwrap_or(last_cursor.head));
         
         let remaining = self.buffer.slice(search_start..);
-        // Simple string search (ropey doesn't have find, convert to string or iterator)
-        // For efficiency, maybe just search chunk by chunk or convert reasonable amount
-        // For now, convert to string (might be slow for huge files)
-        // TODO: Optimize search
+        //Simple string search (ropey doesn't have find, convert to string or iterator)
+        //For efficiency, maybe just search chunk by chunk or convert reasonable amount
+        //For now, convert to string (might be slow for huge files)
+        //TODO: Optimize search
         let remaining_str = remaining.to_string();
         
         if let Some(idx) = remaining_str.find(&search_str) {
@@ -2116,17 +3038,17 @@ impl EditorState {
     fn get_text_object_range(&self, pos: usize, obj: TextObject, scope: SelectionScope) -> (usize, usize) {
         match obj {
             TextObject::Word => {
-                // Simple word selection
+                //Simple word selection
                 let mut start = pos;
                 let mut end = pos;
-                // Expand start
+                //Expand start
                 while start > 0 {
                     let prev_char_idx = self.buffer.byte_to_char(start) - 1;
                     let prev = self.buffer.char(prev_char_idx);
                     if !prev.is_alphanumeric() && prev != '_' { break; }
                     start = self.buffer.char_to_byte(prev_char_idx);
                 }
-                // Expand end
+                //Expand end
                 while end < self.buffer.len_bytes() {
                     let next = self.buffer.char(self.buffer.byte_to_char(end));
                     if !next.is_alphanumeric() && next != '_' { break; }
@@ -2134,7 +3056,7 @@ impl EditorState {
                 }
                 
                 if scope == SelectionScope::Around {
-                    // Include trailing whitespace
+                    //Include trailing whitespace
                     while end < self.buffer.len_bytes() {
                         let next = self.buffer.char(self.buffer.byte_to_char(end));
                         if !next.is_whitespace() || next == '\n' { break; }
@@ -2148,14 +3070,14 @@ impl EditorState {
                 let start = self.buffer.line_to_byte(line_idx);
                 let mut end = self.buffer.line_to_byte(line_idx + 1);
                 if scope == SelectionScope::Inner {
-                    // Exclude newline
+                    //Exclude newline
                     if end > start {
                         let last_char = self.buffer.char(self.buffer.byte_to_char(end - 1));
                         if last_char == '\n' {
                             end -= 1;
                         }
                     }
-                    // Trim leading whitespace
+                    //Trim leading whitespace
                     let line = self.buffer.slice(start..end);
                     let line_str = line.to_string();
                     let leading_ws = line_str.chars().take_while(|c| c.is_whitespace()).count();
@@ -2167,14 +3089,14 @@ impl EditorState {
                     if new_start < new_end {
                         (new_start, new_end)
                     } else {
-                        (start, end) // Fallback
+                        (start, end) //Fallback
                     }
                 } else {
                     (start, end)
                 }
             }
             TextObject::IndentBlock => {
-                // Find block with same or higher indent
+                //Find block with same or higher indent
                 let line_idx = self.buffer.byte_to_line(pos);
                 let get_indent = |idx: usize| -> usize {
                     let line = self.buffer.line(idx);
@@ -2185,11 +3107,11 @@ impl EditorState {
                 let mut start_line = line_idx;
                 let mut end_line = line_idx;
                 
-                // Search up
+                //Search up
                 while start_line > 0 {
                     let prev_line = start_line - 1;
                     let line = self.buffer.line(prev_line);
-                    if line.len_chars() == 1 && line.char(0) == '\n' { break; } // Empty line break
+                    if line.len_chars() == 1 && line.char(0) == '\n' { break; } //Empty line break
                     if get_indent(prev_line) < base_indent { 
                         if scope == SelectionScope::Around { start_line = prev_line; }
                         break; 
@@ -2197,7 +3119,7 @@ impl EditorState {
                     start_line = prev_line;
                 }
                 
-                // Search down
+                //Search down
                 while end_line < self.buffer.len_lines() - 1 {
                     let next_line = end_line + 1;
                     let line = self.buffer.line(next_line);
@@ -2211,8 +3133,8 @@ impl EditorState {
                 (start, end)
             }
             TextObject::Tag => {
-                // Simple tag matching <tag>...</tag>
-                // Search backward for <
+                //Simple tag matching <tag>...</tag>
+                //Search backward for <
                 let mut start = pos;
                 let mut found_start = false;
                 while start > 0 {
@@ -2222,7 +3144,7 @@ impl EditorState {
                 }
                 
                 if found_start {
-                    // Search forward for >
+                    //Search forward for >
                     let mut end = pos;
                     let mut found_end = false;
                     while end < self.buffer.len_bytes() {
@@ -2233,8 +3155,8 @@ impl EditorState {
                     
                     if found_end {
                         if scope == SelectionScope::Inner {
-                            // Exclude tags
-                            // Find first > after start
+                            //Exclude tags
+                            //Find first > after start
                             let mut inner_start = start;
                             while inner_start < end {
                                 let c = self.buffer.char(self.buffer.byte_to_char(inner_start));
@@ -2242,7 +3164,7 @@ impl EditorState {
                                 if c == '>' { break; }
                             }
                             
-                            // Find last < before end
+                            //Find last < before end
                             let mut inner_end = end;
                             while inner_end > start {
                                 let prev_char_idx = self.buffer.byte_to_char(inner_end) - 1;
@@ -2254,7 +3176,7 @@ impl EditorState {
                             if inner_start < inner_end {
                                 (inner_start, inner_end)
                             } else {
-                                (start + 1, end - 1) // Fallback
+                                (start + 1, end - 1) //Fallback
                             }
                         } else {
                             (start, end)
@@ -2348,7 +3270,7 @@ impl EditorState {
                 self.buffer.insert(end, &close_s);
                 self.buffer.insert(start, &open_s);
                 
-                // Adjust cursor
+                //Adjust cursor
                 cursor.anchor = Some(start);
                 cursor.head = end + open_s.len() + close_s.len();
             }
@@ -2486,7 +3408,7 @@ impl EditorState {
         }
         
         let mut sorted_lines: Vec<_> = lines_processed.into_iter().collect();
-        sorted_lines.sort_unstable_by(|a, b| b.cmp(a)); // Descending
+        sorted_lines.sort_unstable_by(|a, b| b.cmp(a)); //Descending
         
         for line_idx in sorted_lines {
             let line_start = self.buffer.line_to_byte(line_idx);
@@ -2561,6 +3483,340 @@ impl EditorState {
         self.status_message = format!("Leaped to {}", query);
         self.mode = EditorMode::Normal;
     }
+
+    //File Explorer methods
+    pub fn toggle_file_explorer(&mut self) {
+        self.show_file_explorer = !self.show_file_explorer;
+        if self.show_file_explorer {
+            self.refresh_explorer();
+        }
+    }
+
+    pub fn refresh_explorer(&mut self) {
+        self.explorer_entries = self.build_explorer_entries(&self.explorer_root.clone(), 0);
+    }
+
+    fn build_explorer_entries(&self, dir: &std::path::Path, depth: usize) -> Vec<ExplorerEntry> {
+        let mut entries = Vec::new();
+        
+        if let Ok(read_dir) = std::fs::read_dir(dir) {
+            let mut dirs: Vec<_> = Vec::new();
+            let mut files: Vec<_> = Vec::new();
+            
+            for entry in read_dir.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    //Skip hidden files
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let is_dir = path.is_dir();
+                    
+                    let explorer_entry = ExplorerEntry {
+                        name,
+                        path,
+                        is_dir,
+                        depth,
+                        expanded: false,
+                    };
+                    
+                    if is_dir {
+                        dirs.push(explorer_entry);
+                    } else {
+                        files.push(explorer_entry);
+                    }
+                }
+            }
+            
+            //Sort directories and files separately
+            dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            
+            //Directories first, then files
+            entries.extend(dirs);
+            entries.extend(files);
+        }
+        
+        entries
+    }
+
+    pub fn explorer_select_next(&mut self) {
+        if !self.explorer_entries.is_empty() {
+            self.explorer_selected = (self.explorer_selected + 1).min(self.explorer_entries.len() - 1);
+        }
+    }
+
+    pub fn explorer_select_prev(&mut self) {
+        if self.explorer_selected > 0 {
+            self.explorer_selected -= 1;
+        }
+    }
+
+    pub fn explorer_toggle_or_open(&mut self) {
+        if self.explorer_selected < self.explorer_entries.len() {
+            let entry = self.explorer_entries[self.explorer_selected].clone();
+            if entry.is_dir {
+                //Toggle directory expansion
+                self.explorer_entries[self.explorer_selected].expanded = !entry.expanded;
+                
+                if self.explorer_entries[self.explorer_selected].expanded {
+                    //Insert children after current entry
+                    let children = self.build_explorer_entries(&entry.path, entry.depth + 1);
+                    let insert_pos = self.explorer_selected + 1;
+                    for (i, child) in children.into_iter().enumerate() {
+                        self.explorer_entries.insert(insert_pos + i, child);
+                    }
+                } else {
+                    //Remove all children (entries with greater depth)
+                    let current_depth = entry.depth;
+                    let mut remove_count = 0;
+                    for i in (self.explorer_selected + 1)..self.explorer_entries.len() {
+                        if self.explorer_entries[i].depth > current_depth {
+                            remove_count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for _ in 0..remove_count {
+                        self.explorer_entries.remove(self.explorer_selected + 1);
+                    }
+                }
+            } else {
+                //Open file
+                if let Err(e) = self.open_with_root(entry.path, false) {
+                    self.status_message = format!("Error opening: {}", e);
+                } else {
+                    self.status_message = "Opened!".to_string();
+                }
+            }
+        }
+    }
+
+    pub fn explorer_collapse_all(&mut self) {
+        //Collapse all directories, keeping only depth 0 entries
+        self.explorer_entries.retain(|e| e.depth == 0);
+        for entry in &mut self.explorer_entries {
+            entry.expanded = false;
+        }
+        self.explorer_selected = 0;
+    }
+
+    pub fn explorer_reload(&mut self) {
+        self.refresh_explorer();
+    }
+
+    //Terminal methods
+    pub fn toggle_terminal(&mut self) {
+        self.show_terminal = !self.show_terminal;
+        self.terminal_focused = self.show_terminal;
+        
+        //Start PTY for active tab if not started
+        if self.show_terminal {
+            self.ensure_terminal_pty(self.terminal_active_tab);
+        }
+    }
+
+    pub fn focus_terminal(&mut self) {
+        self.terminal_focused = true;
+    }
+
+    pub fn unfocus_terminal(&mut self) {
+        self.terminal_focused = false;
+    }
+    
+    fn ensure_terminal_pty(&mut self, index: usize) {
+        //Make sure we have enough PTY slots
+        while self.terminal_ptys.len() <= index {
+            self.terminal_ptys.push(None);
+        }
+        
+        if self.terminal_ptys[index].is_some() {
+            return; //Already started
+        }
+        
+        let pty_system = native_pty_system();
+        
+        let cwd = self.terminal_tabs.get(index)
+            .map(|t| t.cwd.clone())
+            .unwrap_or_else(|| self.explorer_root.clone());
+        
+        let pair = match pty_system.openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status_message = format!("Failed to open PTY: {}", e);
+                return;
+            }
+        };
+        
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+        let mut cmd = CommandBuilder::new(&shell);
+        cmd.cwd(&cwd);
+        
+        if let Err(e) = pair.slave.spawn_command(cmd) {
+            self.status_message = format!("Failed to spawn shell: {}", e);
+            return;
+        }
+        
+        //Get writer for sending input
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                self.status_message = format!("Failed to get PTY writer: {}", e);
+                return;
+            }
+        };
+        
+        //Get reader and start background thread to read output
+        let output_buffer = self.terminal_tabs[index].buffer.clone();
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_message = format!("Failed to get PTY reader: {}", e);
+                return;
+            }
+        };
+        
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break, //EOF
+                    Ok(n) => {
+                        if let Ok(mut output) = output_buffer.lock() {
+                            output.extend_from_slice(&buf[..n]);
+                            //Limit buffer size
+                            if output.len() > 100_000 {
+                                output.drain(0..50_000);
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        
+        self.terminal_ptys[index] = Some(TerminalPty {
+            pair,
+            writer,
+            reader_thread: Some(reader_thread),
+        });
+    }
+
+    pub fn terminal_add_tab(&mut self) {
+        let cwd = self.explorer_root.clone();
+        self.terminal_tabs.push(TerminalTab {
+            title: format!("bash {}", self.terminal_tabs.len() + 1),
+            buffer: Arc::new(Mutex::new(Vec::new())),
+            parsed_offset: 0,
+            screen: TerminalScreen::new(80, 24),
+            cwd,
+            parser: VteParser::new(),
+        });
+        self.terminal_ptys.push(None);
+        self.terminal_active_tab = self.terminal_tabs.len() - 1;
+        self.ensure_terminal_pty(self.terminal_active_tab);
+    }
+
+    pub fn terminal_close_tab(&mut self, index: usize) {
+        if self.terminal_tabs.len() > 1 && index < self.terminal_tabs.len() {
+            self.terminal_tabs.remove(index);
+            if index < self.terminal_ptys.len() {
+                self.terminal_ptys.remove(index);
+            }
+            if self.terminal_active_tab >= self.terminal_tabs.len() {
+                self.terminal_active_tab = self.terminal_tabs.len() - 1;
+            }
+        }
+    }
+
+    pub fn terminal_switch_tab(&mut self, index: usize) {
+        if index < self.terminal_tabs.len() {
+            self.terminal_active_tab = index;
+            self.ensure_terminal_pty(index);
+        }
+    }
+
+    pub fn terminal_process_output(&mut self, cols: u16, rows: u16) {
+        if let Some(tab) = self.terminal_tabs.get_mut(self.terminal_active_tab) {
+            //resize screen
+            if tab.screen.width != cols || tab.screen.height != rows {
+                tab.screen.resize(cols.max(1), rows.max(1));
+            }
+
+            let parser = &mut tab.parser;
+            if let Ok(buf) = tab.buffer.lock() {
+                if tab.parsed_offset < buf.len() {
+                    let data = &buf[tab.parsed_offset..];
+                    let mut performer = TerminalPerform { screen: &mut tab.screen };
+                    for byte in data {
+                        parser.advance(&mut performer, *byte);
+                    }
+                    tab.parsed_offset = buf.len();
+                }
+            }
+        }
+    }
+
+    pub fn terminal_send_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        
+        let index = self.terminal_active_tab;
+        self.ensure_terminal_pty(index);
+        
+        if let Some(Some(pty)) = self.terminal_ptys.get_mut(index) {
+            let bytes: Vec<u8> = match key.code {
+                KeyCode::Char(c) => {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        //Convert to control character
+                        let ctrl_char = (c.to_ascii_uppercase() as u8).wrapping_sub(b'A').wrapping_add(1);
+                        vec![ctrl_char]
+                    } else {
+                        c.to_string().into_bytes()
+                    }
+                }
+                KeyCode::Enter => vec![b'\r'],
+                KeyCode::Backspace => vec![127], //DEL character
+                KeyCode::Tab => vec![b'\t'],
+                KeyCode::Up => b"\x1b[A".to_vec(),
+                KeyCode::Down => b"\x1b[B".to_vec(),
+                KeyCode::Right => b"\x1b[C".to_vec(),
+                KeyCode::Left => b"\x1b[D".to_vec(),
+                KeyCode::Home => b"\x1b[H".to_vec(),
+                KeyCode::End => b"\x1b[F".to_vec(),
+                KeyCode::PageUp => b"\x1b[5~".to_vec(),
+                KeyCode::PageDown => b"\x1b[6~".to_vec(),
+                KeyCode::Delete => b"\x1b[3~".to_vec(),
+                KeyCode::Insert => b"\x1b[2~".to_vec(),
+                _ => return,
+            };
+            
+            let _ = pty.writer.write_all(&bytes);
+            let _ = pty.writer.flush();
+        }
+    }
+    
+    pub fn terminal_resize(&mut self, cols: u16, rows: u16) {
+        let index = self.terminal_active_tab;
+        if let Some(Some(pty)) = self.terminal_ptys.get_mut(index) {
+            let _ = pty.pair.master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        if let Some(tab) = self.terminal_tabs.get_mut(index) {
+            if tab.screen.width != cols || tab.screen.height != rows {
+                tab.screen.resize(cols.max(1), rows.max(1));
+            }
+        }
+    }
+    
 }
 
 #[cfg(test)]

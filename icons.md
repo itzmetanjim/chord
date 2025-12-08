@@ -72,7 +72,7 @@ file \uf15b blue
 symlink \uf481 green
 dotfile \uea7b darker blue
 dot gitignore file \ue65d
-folder \udb80\ude4b
-dotfolder \udb80\ude56
-dot git folder \ue5fb
-node modules folder \ue5fa
+folder \udb80\ude4b yellow
+dotfolder \udb80\ude56 gray
+dot git folder \ue5fb orange-gray
+node modules folder \ue5fa green

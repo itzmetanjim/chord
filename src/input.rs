@@ -1,11 +1,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::UnicodeWidthStr;
 use ratatui::layout::{Rect, Layout, Constraint, Direction as LayoutDirection};
 use crate::actions::{Action, Direction, Motion, SelectionScope, TextObject};
-use crate::state::{EditorState, EditorMode};
+use crate::state::{EditorState, EditorMode, PanelDrag};
 
 pub fn get_action(key: KeyEvent) -> Option<Action> {
     match key.code {
-        // 1. SYSTEM & META
+        //1. SYSTEM & META
         KeyCode::Char('q') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Quit),
         KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Save),
         KeyCode::Char('S') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => Some(Action::SaveAs),
@@ -21,7 +22,7 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('m') if key.modifiers == KeyModifiers::ALT => Some(Action::CommandPalette),
         KeyCode::Char(c) if key.modifiers == KeyModifiers::ALT && c.is_ascii_digit() => Some(Action::Debug(format!("QuickCount {}", c))),
 
-        // 2. HISTORY & CLIPBOARD
+        //2. HISTORY & CLIPBOARD
         KeyCode::Char('z') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Undo),
         KeyCode::Char('y') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Redo),
         KeyCode::Char('z') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => Some(Action::Redo),
@@ -30,7 +31,7 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('v') if key.modifiers == KeyModifiers::CONTROL => Some(Action::Paste),
         KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => Some(Action::SelectAll),
 
-        // 3. BASIC NAVIGATION & 4. SELECTION
+        //3. BASIC NAVIGATION & 4. SELECTION
         KeyCode::Right => match key.modifiers {
             KeyModifiers::NONE => Some(Action::Move(Motion::Char, Direction::Right)),
             KeyModifiers::CONTROL => Some(Action::Move(Motion::Word, Direction::Right)),
@@ -73,18 +74,18 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         },
         
         KeyCode::Home => match key.modifiers {
-            KeyModifiers::NONE => Some(Action::Move(Motion::Line, Direction::Backward)), // Line Start
-            KeyModifiers::CONTROL => Some(Action::Move(Motion::File, Direction::Backward)), // File Start
-            KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Backward)), // Select to Line Start
-            m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::File, Direction::Backward)), // Select to File Start
+            KeyModifiers::NONE => Some(Action::Move(Motion::Line, Direction::Backward)), //Line Start
+            KeyModifiers::CONTROL => Some(Action::Move(Motion::File, Direction::Backward)), //File Start
+            KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Backward)), //Select to Line Start
+            m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::File, Direction::Backward)), //Select to File Start
             _ => None,
         },
         KeyCode::End => match key.modifiers {
-            KeyModifiers::NONE => Some(Action::Move(Motion::Line, Direction::Forward)), // Line End
-            KeyModifiers::CONTROL => Some(Action::Move(Motion::File, Direction::Forward)), // File End
-            KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Forward)), // Select to Line End
-            m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::File, Direction::Forward)), // Select to File End
-            KeyModifiers::ALT => Some(Action::SelectTextObject(TextObject::Line, SelectionScope::Inner)), // M-End same as M-l
+            KeyModifiers::NONE => Some(Action::Move(Motion::Line, Direction::Forward)), //Line End
+            KeyModifiers::CONTROL => Some(Action::Move(Motion::File, Direction::Forward)), //File End
+            KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Forward)), //Select to Line End
+            m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::File, Direction::Forward)), //Select to File End
+            KeyModifiers::ALT => Some(Action::SelectTextObject(TextObject::Line, SelectionScope::Inner)), //M-End same as M-l
             _ => None,
         },
         KeyCode::PageUp => match key.modifiers {
@@ -98,19 +99,19 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
             _ => None,
         },
 
-        // 5. POWER MOTIONS
+        //5. POWER MOTIONS
         KeyCode::Char('f') if key.modifiers == KeyModifiers::ALT => Some(Action::FindChar(Direction::Forward)),
         KeyCode::Char('F') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::SelectToChar(Direction::Forward)),
         KeyCode::Char('f') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::CONTROL) => Some(Action::FindChar(Direction::Backward)),
         KeyCode::Char('F') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL) => Some(Action::SelectToChar(Direction::Backward)),
-        // Fallback for terminals sending lowercase with shift
+        //Fallback for terminals sending lowercase with shift
         KeyCode::Char('f') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::SelectToChar(Direction::Forward)),
         KeyCode::Char('f') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL) => Some(Action::SelectToChar(Direction::Backward)),
         
         KeyCode::Char('j') if key.modifiers == KeyModifiers::ALT => Some(Action::Leap),
         KeyCode::Char('J') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::LeapSelect),
 
-        // 6. TEXT OBJECTS
+        //6. TEXT OBJECTS
         KeyCode::Char('w') if key.modifiers == KeyModifiers::ALT => Some(Action::SelectTextObject(TextObject::Word, SelectionScope::Inner)),
         KeyCode::Char('W') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::SelectTextObject(TextObject::Word, SelectionScope::Around)),
         KeyCode::Char('t') if key.modifiers == KeyModifiers::ALT => Some(Action::SelectTextObject(TextObject::Tag, SelectionScope::Inner)),
@@ -120,22 +121,22 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('l') if key.modifiers == KeyModifiers::ALT => Some(Action::SelectTextObject(TextObject::Line, SelectionScope::Inner)),
         KeyCode::Char('L') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::SelectTextObject(TextObject::Line, SelectionScope::Around)),
 
-        // 7. ADVANCED SELECTION
+        //7. ADVANCED SELECTION
         KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => Some(Action::SelectNextOccurrence),
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => Some(Action::UndoLastCursor),
 
-        // 8. EDITING & TRANSFORMATION
+        //8. EDITING & TRANSFORMATION
         KeyCode::Char(c) if key.modifiers == KeyModifiers::NONE => Some(Action::InsertChar(c)),
         KeyCode::Char(c) if key.modifiers == KeyModifiers::SHIFT => Some(Action::InsertChar(c)),
         KeyCode::Enter if key.modifiers == KeyModifiers::NONE => Some(Action::InsertNewline),
-        KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => Some(Action::InsertNewline), // S-Enter
+        KeyCode::Enter if key.modifiers == KeyModifiers::SHIFT => Some(Action::InsertNewline), //S-Enter
         KeyCode::Tab if key.modifiers == KeyModifiers::NONE => Some(Action::InsertTab),
-        KeyCode::BackTab => Some(Action::Dedent), // S-Tab usually comes as BackTab
+        KeyCode::BackTab => Some(Action::Dedent), //S-Tab usually comes as BackTab
         
         KeyCode::Backspace => match key.modifiers {
             KeyModifiers::NONE => Some(Action::Delete(Motion::Char, Direction::Backward)),
             KeyModifiers::CONTROL => Some(Action::Delete(Motion::Word, Direction::Backward)),
-            KeyModifiers::ALT => Some(Action::DeleteTextObject(TextObject::Word, SelectionScope::Inner)), // M-Backspace -> M-w Backspace
+            KeyModifiers::ALT => Some(Action::DeleteTextObject(TextObject::Word, SelectionScope::Inner)), //M-Backspace -> M-w Backspace
             _ => None,
         },
         KeyCode::Delete => match key.modifiers {
@@ -147,20 +148,23 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('s') if key.modifiers == KeyModifiers::ALT => Some(Action::Surround),
         KeyCode::Char('o') if key.modifiers == KeyModifiers::ALT => Some(Action::ForceIndent),
         KeyCode::Char('O') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::ForceDedent),
-        // Fallback
+        //Fallback
         KeyCode::Char('o') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::ForceDedent),
         KeyCode::Char('.') if key.modifiers == KeyModifiers::ALT => Some(Action::Repeat),
         KeyCode::Char('>') if key.modifiers == KeyModifiers::ALT => Some(Action::Repeat),
 
-        // 9. SEARCH UI
+        //9. SEARCH UI
         KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => Some(Action::OpenFind),
         KeyCode::Char('r') if key.modifiers == KeyModifiers::CONTROL => Some(Action::OpenReplace),
         KeyCode::Char('z') if key.modifiers == KeyModifiers::ALT => Some(Action::RepeatFind),
         KeyCode::Char('Z') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::RepeatFindReverse),
 
-        // 10. OTHERS
+        //10. PANELS
         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => Some(Action::ToggleFileExplorer),
+        KeyCode::F(4) => Some(Action::ToggleFileExplorer), //Fallback for C-e
         KeyCode::Char('`') if key.modifiers == KeyModifiers::CONTROL => Some(Action::ToggleTerminal),
+        KeyCode::Char('2') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => Some(Action::ToggleTerminal), //C-` sends C-S-2
+        KeyCode::F(3) => Some(Action::ToggleTerminal), //Fallback
 
         _ => None,
     }
@@ -171,7 +175,44 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
     
     use crate::state::PromptType;
     
-    // Check for Prompt Mode first to avoid borrow checker issues
+    let mx = mouse.column;
+    let my = mouse.row;
+    
+    //Handle context menu clicks first
+    if let Some((menu_x, menu_y)) = state.context_menu_pos {
+        let items = state.context_menu_items();
+        let menu_width = items.iter().map(|i| i.label.len()).max().unwrap_or(10) + 6;
+        let menu_height = items.len() + 2;
+        
+        //Clamp menu position to screen
+        let menu_x = menu_x.min(area.width.saturating_sub(menu_width as u16));
+        let menu_y = menu_y.min(area.height.saturating_sub(menu_height as u16));
+        
+        if mx >= menu_x && mx < menu_x + menu_width as u16 && my >= menu_y && my < menu_y + menu_height as u16 {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    //Click inside menu
+                    let rel_y = (my - menu_y).saturating_sub(1); //-1 for border
+                    if (rel_y as usize) < items.len() {
+                        state.invoke_context_menu_action(rel_y as usize);
+                    }
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    //Right-click in menu closes it
+                    state.clear_context_menu();
+                    return;
+                }
+                _ => return, //Consume all events in menu area
+            }
+        } else if matches!(mouse.kind, MouseEventKind::Down(_)) {
+            //Click outside menu closes it
+            state.clear_context_menu();
+            //Fall through to handle the click normally
+        }
+    }
+    
+    //Check for Prompt Mode first to avoid borrow checker issues
     let current_prompt_type = if let EditorMode::Prompt { ref prompt_type, .. } = state.mode {
         Some(prompt_type.clone())
     } else {
@@ -179,7 +220,7 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
     };
 
     if let Some(ref prompt_type) = current_prompt_type {
-        // Handle Replace UI
+        //Handle Replace UI
         if *prompt_type == PromptType::Replace || *prompt_type == PromptType::FindForReplace {
             let width = 50;
             let _height = 9;
@@ -190,64 +231,62 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             let inner_y = y + 1;
             
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                let mx = mouse.column;
-                let my = mouse.row;
                 
-                // Row 1: Find Input (y+1)
+                //Row 1: Find Input (y+1)
                 if my == inner_y {
-                    // Input: x+1 .. x+37 (Widen click area)
+                    //Input: x+1 .. x+37 (Widen click area)
                     if mx >= inner_x && mx < inner_x + 36 {
-                        // Switch to FindForReplace
+                        //Switch to FindForReplace
                         if *prompt_type != PromptType::FindForReplace {
                             state.handle_action(Action::Debug("OpenFindInReplacePrompt".to_string()));
                         }
                     }
-                    // Regex: x+37 .. x+40
+                    //Regex: x+37 .. x+40
                     if mx >= inner_x + 36 && mx < inner_x + 39 {
                         state.find_regex = !state.find_regex;
                         state.on_find_settings_changed();
-                        state.handle_action(Action::RepeatFind); // Trigger search
+                        state.handle_action(Action::RepeatFind); //Trigger search
                     }
-                    // Case: x+40 .. x+43
+                    //Case: x+40 .. x+43
                     if mx >= inner_x + 39 && mx < inner_x + 42 {
                         state.find_case_sensitive = !state.find_case_sensitive;
                         state.on_find_settings_changed();
-                        state.handle_action(Action::RepeatFind); // Trigger search
+                        state.handle_action(Action::RepeatFind); //Trigger search
                     }
                 }
                 
-                // Row 2: Replace Input (y+3)
+                //Row 2: Replace Input (y+3)
                 if my == inner_y + 2 {
-                    // Input: x+1 .. x+48 (Widen click area)
+                    //Input: x+1 .. x+48 (Widen click area)
                     if mx >= inner_x && mx < inner_x + 48 {
-                        // Switch to Replace
+                        //Switch to Replace
                         if *prompt_type != PromptType::Replace {
                             state.handle_action(Action::Debug("OpenReplacePrompt".to_string()));
                         }
                     }
                 }
                 
-                // Row 3: Search/Replace Buttons (y+5)
+                //Row 3: Search/Replace Buttons (y+5)
                 if my == inner_y + 4 {
-                    // Prev: x+1 .. x+11
+                    //Prev: x+1 .. x+11
                     if mx >= inner_x && mx < inner_x + 10 {
                         state.handle_action(Action::RepeatFindReverse);
                     }
-                    // Next: x+12 .. x+22
+                    //Next: x+12 .. x+22
                     if mx >= inner_x + 11 && mx < inner_x + 21 {
                         state.handle_action(Action::RepeatFind);
                     }
-                    // Replace: x+23 .. x+36
+                    //Replace: x+23 .. x+36
                     if mx >= inner_x + 22 && mx < inner_x + 35 {
                         state.handle_action(Action::Debug("ReplaceCurrent".to_string()));
                     }
-                    // All: x+37 .. x+46
+                    //All: x+37 .. x+46
                     if mx >= inner_x + 36 && mx < inner_x + 45 {
                         state.handle_action(Action::Debug("ReplaceAll".to_string()));
                     }
                 }
 
-                // Row 4: Cancel / Exit (y+7)
+                //Row 4: Cancel / Exit (y+7)
                 if my == inner_y + 6 {
                     if mx >= inner_x && mx < inner_x + 12 {
                         state.handle_action(Action::PromptCancel);
@@ -288,7 +327,7 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                     }
                 }
 
-                // Row 2: Prev / Next buttons
+                //Row 2: Prev / Next buttons
                 if my == inner_y + 2 {
                     if mx >= inner_x && mx < inner_x + 12 {
                         state.handle_action(Action::RepeatFindReverse);
@@ -298,7 +337,7 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                     }
                 }
 
-                // Row 3: Cancel / Exit
+                //Row 3: Cancel / Exit
                 if my == inner_y + 4 {
                     if mx >= inner_x && mx < inner_x + 12 {
                         state.handle_action(Action::PromptCancel);
@@ -311,10 +350,10 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             return;
         }
     }
-    // Handle Prompt Mode Mouse Events (Normal Prompts)
-    if let EditorMode::Prompt { ref mut selected_option, ref mut scroll_offset, ref completion_options, .. } = state.mode {
-        // Re-calculate layout to find where we clicked
-        // This duplicates logic from ui.rs, which is not ideal but necessary without a shared layout engine
+    //Handle Prompt Mode Mouse Events (Normal Prompts)
+    if let EditorMode::Prompt { ref mut selected_option, ref mut scroll_offset, ref completion_options, ref prompt_type, ref base_dir, ref input, .. } = state.mode {
+        //Re-calculate layout to find where we clicked
+        //This duplicates logic from ui.rs, which is not ideal but necessary without a shared layout engine
         let popup_layout = Layout::default()
             .direction(LayoutDirection::Vertical)
             .constraints([
@@ -335,8 +374,8 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
         
         let popup_area = horizontal_layout[1];
         
-        // Inner layout
-        // Block takes 1 char border
+        //Inner layout
+        //Block takes 1 char border
         let inner_area = Rect {
             x: popup_area.x + 1,
             y: popup_area.y + 1,
@@ -347,26 +386,53 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
         let chunks = Layout::default()
             .direction(LayoutDirection::Vertical)
             .constraints([
-                Constraint::Length(3), // Input box
-                Constraint::Min(1),    // List
+                Constraint::Length(3), //Input box
+                Constraint::Min(1),    //List
             ])
             .split(inner_area);
         
         let list_area = chunks[1];
+        
+        let is_open_prompt = *prompt_type == PromptType::Open;
+        let base_dir_clone = base_dir.clone();
+        let input_clone = input.clone();
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let mx = mouse.column;
-                let my = mouse.row;
+                
+                //Check title bar buttons (new file/folder) for Open prompt
+                let title_y = popup_area.y;
+                if my == title_y && mx >= popup_area.x && mx < popup_area.x + popup_area.width && is_open_prompt {
+                    //Derive width from actual button text to match render
+                    let button_text = format!(" {} {}", "\u{ea7f}", "\u{ea80}");
+                    let button_w = UnicodeWidthStr::width(button_text.as_str()) as u16;
+                    let available = popup_area.width.saturating_sub(1); //border
+                    let padding = available.saturating_sub(button_w);
+                    let button_start_x = popup_area.x + padding;
 
-                // Check List Click
+                    let bw = button_w.max(2);
+                    let half = bw / 2;
+                    let mid = button_start_x + half;
+                    let end = button_start_x + bw;
+
+                    if mx < mid {
+                        let _ = selected_option;
+                        let _ = scroll_offset;
+                        let _ = completion_options;
+                        state.start_inline_new_file(None);
+                        return;
+                    } else if mx < end {
+                        let _ = selected_option;
+                        let _ = scroll_offset;
+                        let _ = completion_options;
+                        state.start_inline_new_folder(None);
+                        return;
+                    }
+                }
+
                 if mx >= list_area.x && mx < list_area.x + list_area.width &&
                    my >= list_area.y && my < list_area.y + list_area.height {
                     
-                    // Calculate index
-                    // list_area has borders? No, chunks[1] is inside the main block.
-                    // But List widget has borders too in ui.rs: .block(Block::default().borders(Borders::ALL)...)
-                    // So actual list items are inside that.
                     let list_inner_area = Rect {
                         x: list_area.x + 1,
                         y: list_area.y + 1,
@@ -382,7 +448,6 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                         
                         if index < completion_options.len() {
                             if *selected_option == index {
-                                // Second click on same item -> Confirm
                                 state.handle_action(Action::InsertNewline);
                                 return;
                             }
@@ -391,43 +456,76 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                     }
                 }
 
-                // Check Buttons Click (Bottom Border)
-                // The popup_area includes the border.
-                // Bottom border is at y = popup_area.y + popup_area.height - 1
                 let bottom_y = popup_area.y + popup_area.height - 1;
                 if my == bottom_y && mx >= popup_area.x && mx < popup_area.x + popup_area.width {
-                    // We need to guess where "Open" and "Cancel" are.
-                    // They are centered.
-                    // " [ Open ]  [ Cancel ] "
-                    // Lengths:
-                    // " [ " = 3
-                    // "Open" = 4
-                    // " ] " = 3
-                    // " " = 1
-                    // " [ " = 3
-                    // "Cancel" = 6
-                    // " ] " = 3
-                    // Total = 3+4+3 + 1 + 3+6+3 = 10 + 1 + 12 = 23 chars
                     
                     let center_x = popup_area.x + popup_area.width / 2;
                     let start_x = center_x.saturating_sub(23 / 2);
                     
-                    // Open button range: start_x + 3 .. start_x + 3 + 4
                     let open_start = start_x + 3;
                     let open_end = open_start + 4;
                     
-                    // Cancel button range: start_x + 10 + 1 + 3 .. start_x + 10 + 1 + 3 + 6
-                    // = start_x + 14 .. start_x + 20
                     let cancel_start = start_x + 14;
                     let cancel_end = cancel_start + 6;
                     
                     if mx >= open_start && mx < open_end {
-                        state.handle_action(Action::InsertNewline); // Confirm
+                        state.handle_action(Action::InsertNewline); //Confirm
                         return;
                     }
                     
                     if mx >= cancel_start && mx < cancel_end {
-                        state.handle_action(Action::Quit); // Cancel
+                        state.handle_action(Action::Quit); //Cancel
+                        return;
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                //Right-click on item in prompt list
+                let list_inner_area = Rect {
+                    x: list_area.x + 1,
+                    y: list_area.y + 1,
+                    width: list_area.width.saturating_sub(2),
+                    height: list_area.height.saturating_sub(2),
+                };
+
+                if mx >= list_inner_area.x && mx < list_inner_area.x + list_inner_area.width &&
+                   my >= list_inner_area.y && my < list_inner_area.y + list_inner_area.height {
+                    
+                    let row_idx = (my - list_inner_area.y) as usize;
+                    let index = *scroll_offset + row_idx;
+                    
+                    if index < completion_options.len() {
+                        *selected_option = index;
+                        //Get the selected path
+                        let selected_str = &completion_options[index];
+                        
+                        //Build the full path using cloned input
+                        let prefix = if let Some(idx) = input_clone.rfind('/') {
+                            &input_clone[..=idx]
+                        } else {
+                            ""
+                        };
+                        
+                        let full_input = format!("{}{}", prefix, selected_str);
+                        let expanded = if full_input.starts_with("~") {
+                            if let Ok(home) = std::env::var("HOME") {
+                                full_input.replacen("~", &home, 1)
+                            } else { full_input }
+                        } else { full_input };
+                        
+                        let path = base_dir_clone.join(&expanded);
+                        let is_dir = selected_str.ends_with('/') || path.is_dir();
+                        
+                        let selection = crate::state::ContextSelection {
+                            path,
+                            is_dir,
+                            location: crate::state::ContextLocation::OpenDialog,
+                        };
+                        
+                        let _ = selected_option;
+                        let _ = scroll_offset;
+                        let _ = completion_options;
+                        state.set_context_menu((mx, my), selection);
                         return;
                     }
                 }
@@ -435,8 +533,8 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             MouseEventKind::ScrollDown => {
                 if *selected_option < completion_options.len().saturating_sub(1) {
                     *selected_option += 1;
-                    // Adjust scroll
-                    if *selected_option >= *scroll_offset + 10 { // Assuming 10 visible items approx
+                    //Adjust scroll
+                    if *selected_option >= *scroll_offset + 10 { //Assuming 10 visible items approx
                         *scroll_offset = *selected_option + 1 - 10;
                     }
                 }
@@ -444,7 +542,7 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             MouseEventKind::ScrollUp => {
                 if *selected_option > 0 {
                     *selected_option -= 1;
-                    // Adjust scroll
+                    //Adjust scroll
                     if *selected_option < *scroll_offset {
                         *scroll_offset = *selected_option;
                     }
@@ -455,19 +553,222 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
         return;
     }
 
-    let (content_width, line_num_width) = editor_metrics(state, area);
+    //Calculate panel areas (must match ui.rs layout)
+    let mut main_x = area.x;
+    let mut main_width = area.width;
+    let mut main_height = area.height.saturating_sub(1); //Reserve 1 for status bar
+    let explorer_area = if state.show_file_explorer {
+        let desired = state.explorer_width;
+        let max_width = area.width.saturating_sub(20).max(5);
+        let width = desired.clamp(10, max_width).min(area.width / 2);
+        state.explorer_width = width;
+        main_x = area.x + width;
+        main_width = main_width.saturating_sub(width);
+        Some(Rect {
+            x: area.x,
+            y: area.y,
+            width,
+            height: main_height,
+        })
+    } else {
+        None
+    };
+    
+    let terminal_area = if state.show_terminal {
+        let desired = state.terminal_height;
+        let max_height = main_height.saturating_sub(3).max(3);
+        let height = desired.clamp(3, max_height);
+        state.terminal_height = height;
+        main_height = main_height.saturating_sub(height);
+        Some(Rect {
+            x: main_x,
+            y: area.y + main_height,
+            width: main_width,
+            height,
+        })
+    } else {
+        None
+    };
+    
+    let editor_area = Rect {
+        x: main_x,
+        y: area.y,
+        width: main_width,
+        height: main_height,
+    };
+    
+    let mx = mouse.column;
+    let my = mouse.row;
+
+    //Handle drag start/stop and live resize for explorer/terminal dividers
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(exp_area) = explorer_area {
+                let divider_x = exp_area.x + exp_area.width;
+                if mx == divider_x && my >= exp_area.y && my < exp_area.y + exp_area.height {
+                    state.dragging_panel = Some(PanelDrag::Explorer);
+                    return;
+                }
+            }
+            if let Some(term_area) = terminal_area {
+                let divider_y = term_area.y;
+                if my == divider_y && mx >= term_area.x && mx < term_area.x + term_area.width {
+                    state.dragging_panel = Some(PanelDrag::Terminal);
+                    return;
+                }
+            }
+        }
+        MouseEventKind::Up(_) => {
+            state.dragging_panel = None;
+        }
+        MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
+            match state.dragging_panel {
+                Some(PanelDrag::Explorer) => {
+                    let max_width = area.width.saturating_sub(20).max(5);
+                    let new_width = (mx.saturating_sub(area.x) + 1).clamp(10, max_width).min(area.width / 2);
+                    state.explorer_width = new_width;
+                    return;
+                }
+                Some(PanelDrag::Terminal) => {
+                    let main_h = area.height.saturating_sub(1);
+                    let max_h = main_h.saturating_sub(3).max(3);
+                    //terminal height is from divider to bottom of main area
+                    let new_height = (area.y + main_h).saturating_sub(my).clamp(3, max_h);
+                    state.terminal_height = new_height;
+                    return;
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+    
+    //Handle file explorer clicks
+    if let Some(exp_area) = explorer_area
+        && mx >= exp_area.x && mx < exp_area.x + exp_area.width 
+        && my >= exp_area.y && my < exp_area.y + exp_area.height 
+    {
+        match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    state.unfocus_terminal();
+                    
+                    //No header buttons; allow header clicks to fall through (no selection triggered for y == exp_area.y)
+                    if my == exp_area.y {
+                        return;
+                    }
+                    
+                    //Header is at y=0, content starts at y=1
+                    if my > exp_area.y {
+                        let row = (my - exp_area.y - 1) as usize; //-1 for header
+                        let index = state.explorer_scroll + row;
+                        if index < state.explorer_entries.len() {
+                            if state.explorer_selected == index {
+                                //Double click - toggle/open
+                                state.explorer_toggle_or_open();
+                            } else {
+                                state.explorer_selected = index;
+                            }
+                        }
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) => {
+                    state.unfocus_terminal();
+                    //Right-click in content area
+                    if my > exp_area.y {
+                        let row = (my - exp_area.y - 1) as usize;
+                        let index = state.explorer_scroll + row;
+                        if index < state.explorer_entries.len() {
+                            state.explorer_selected = index;
+                            if let Some(entry) = state.explorer_entries.get(index) {
+                                let selection = crate::state::ContextSelection {
+                                    path: entry.path.clone(),
+                                    is_dir: entry.is_dir,
+                                    location: crate::state::ContextLocation::Explorer,
+                                };
+                                state.set_context_menu((mx, my), selection);
+                            }
+                        }
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    state.explorer_select_next();
+                }
+                MouseEventKind::ScrollUp => {
+                    state.explorer_select_prev();
+                }
+                _ => {}
+            }
+            return;
+    }
+    
+    //Handle terminal clicks
+    if let Some(term_area) = terminal_area
+        && mx >= term_area.x && mx < term_area.x + term_area.width 
+        && my >= term_area.y && my < term_area.y + term_area.height 
+    {
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            state.focus_terminal();
+            
+            //Check if clicking on tab bar (row 1 = y+1)
+            let tab_bar_y = term_area.y + 1;
+            if my == tab_bar_y {
+                //Parse tab positions - Layout: " TERMINAL   tab1 ×  + "
+                //TERMINAL label takes about 12 characters
+                let mut x_pos = term_area.x + 12; //After "TERMINAL  "
+                
+                for (i, tab) in state.terminal_tabs.iter().enumerate() {
+                    //Calculate actual tab width including spaces
+                    let tab_content_width = tab.title.len() as u16 + 2; //" title "
+                    let close_width = if state.terminal_tabs.len() > 1 { 3 } else { 0 }; //" × "
+                    let total_tab_width = tab_content_width + close_width + 1; //+1 for separator
+                    
+                    if mx >= x_pos && mx < x_pos + total_tab_width {
+                        if state.terminal_tabs.len() > 1 {
+                            //Check if clicking close button (last 3 chars " × ")
+                            let close_start = x_pos + tab_content_width;
+                            if mx >= close_start && mx < close_start + 3 {
+                                state.terminal_close_tab(i);
+                                return;
+                            }
+                        }
+                        state.terminal_switch_tab(i);
+                        return;
+                    }
+                    x_pos += total_tab_width;
+                }
+                
+                //Check if clicking "+ " button (new tab) - it's after all tabs
+                if mx >= x_pos && mx < x_pos + 4 {
+                    state.terminal_add_tab();
+                    return;
+                }
+            }
+        }
+        return;
+    }
+    
+    //Unfocus terminal only when clicking in editor area (not just hovering)
+    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+        state.unfocus_terminal();
+    }
+
+    let (content_width, line_num_width) = editor_metrics(state, editor_area);
     state.clamp_scroll_position(content_width);
+
+    //Adjust mouse coordinates relative to editor area
+    let rel_row = my.saturating_sub(editor_area.y) as usize;
+    let rel_col = mx.saturating_sub(editor_area.x);
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
             let (line_idx, wrap_idx) = state.advance_visual_position(
                 state.scroll_line,
                 state.scroll_wrap,
-                mouse.row as usize,
+                rel_row,
                 content_width,
             );
-            let gutter = (line_num_width as u16 + 1).min(area.width);
-            let text_col = mouse.column.saturating_sub(gutter) as usize;
+            let gutter = (line_num_width as u16 + 1).min(editor_area.width);
+            let text_col = rel_col.saturating_sub(gutter) as usize;
             let byte_idx = state.byte_for_visual_col(line_idx, wrap_idx, text_col, content_width);
 
             state.cursors = vec![crate::state::Cursor::new(byte_idx)];
@@ -477,11 +778,11 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             let (line_idx, wrap_idx) = state.advance_visual_position(
                 state.scroll_line,
                 state.scroll_wrap,
-                mouse.row as usize,
+                rel_row,
                 content_width,
             );
-            let gutter = (line_num_width as u16 + 1).min(area.width);
-            let text_col = mouse.column.saturating_sub(gutter) as usize;
+            let gutter = (line_num_width as u16 + 1).min(editor_area.width);
+            let text_col = rel_col.saturating_sub(gutter) as usize;
             let byte_idx = state.byte_for_visual_col(line_idx, wrap_idx, text_col, content_width);
 
             let cursor = &mut state.cursors[state.main_cursor_idx];

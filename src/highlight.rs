@@ -22,6 +22,12 @@ pub struct HighlightManager {
     language: Option<&'static LanguageDefinition>,
 }
 
+impl Default for HighlightManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HighlightManager {
     pub fn new() -> Self {
         Self {
@@ -96,14 +102,14 @@ impl HighlightManager {
     }
 
     fn set_language(&mut self, definition: Option<&'static LanguageDefinition>) -> Option<Language> {
-        if let Some(def) = definition {
-            if let Some((language, config)) = def.build_configuration() {
-                self.language = Some(def);
-                self.config = Some(config);
-                // Reset highlighter to clear any cached state from previous language
-                self.highlighter = Highlighter::new();
-                return Some(language);
-            }
+        if let Some(def) = definition
+            && let Some((language, config)) = def.build_configuration() 
+        {
+            self.language = Some(def);
+            self.config = Some(config);
+            //reset highlighter to clear any cached state from previous language
+            self.highlighter = Highlighter::new();
+            return Some(language);
         }
         self.clear_language();
         None

@@ -14,34 +14,89 @@ use unicode_width::UnicodeWidthStr;
 pub fn draw(f: &mut Frame, state: &mut EditorState) {
     let area = f.area();
     
-    // Set background color for the entire editor
-    let bg_block = Block::default().style(Style::default().bg(DARK_THEME.bg)); // Dark slight bluey grey
+    //Set background color for the entire editor
+    let bg_block = Block::default().style(Style::default().bg(DARK_THEME.bg));
     f.render_widget(bg_block, area);
 
-    // Reserve bottom line for status bar
+    //Calculate layout based on visible panels
+    let mut main_x = area.x;
+    let mut main_width = area.width;
+    let mut main_height = area.height.saturating_sub(1); //Reserve 1 for status bar
+    
+    //File explorer on the left
+    let explorer_area = if state.show_file_explorer {
+        let desired = state.explorer_width;
+        let max_width = area.width.saturating_sub(20).max(5); //leave room for editor
+        let width = desired.clamp(10, max_width).min(area.width / 2);
+        state.explorer_width = width; //persist clamped value
+        main_x = area.x + width;
+        main_width = main_width.saturating_sub(width);
+        Some(Rect {
+            x: area.x,
+            y: area.y,
+            width,
+            height: main_height,
+        })
+    } else {
+        None
+    };
+    
+    //Terminal at the bottom
+    let terminal_area = if state.show_terminal {
+        let desired = state.terminal_height;
+        let max_height = main_height.saturating_sub(3).max(3);
+        let height = desired.clamp(3, max_height);
+        state.terminal_height = height;
+        main_height = main_height.saturating_sub(height);
+        Some(Rect {
+            x: main_x,
+            y: area.y + main_height,
+            width: main_width,
+            height,
+        })
+    } else {
+        None
+    };
+    
+    //Editor area (what remains)
     let editor_area = Rect {
-        x: area.x,
+        x: main_x,
         y: area.y,
-        width: area.width,
-        height: area.height.saturating_sub(1),
+        width: main_width,
+        height: main_height,
     };
     
     let status_area = Rect {
         x: area.x,
-        y: area.y + editor_area.height,
+        y: area.y + area.height.saturating_sub(1),
         width: area.width,
         height: 1,
     };
     
-    // Render the editor content
-    render_editor(f, state, editor_area);
+    //Render file explorer if visible
+    if let Some(explorer_rect) = explorer_area {
+        render_file_explorer(f, state, explorer_rect);
+    }
     
-    // Render the status line
+    //Render the editor content (don't set cursor if terminal is focused)
+    render_editor(f, state, editor_area, !state.terminal_focused);
+    
+    //Render terminal if visible
+    if let Some(terminal_rect) = terminal_area {
+        render_terminal(f, state, terminal_rect);
+    }
+    
+    //Render the status line
     render_status_line(f, state, status_area);
 
-    // Render Prompt if active
+    //Render Prompt if active
     if let EditorMode::Prompt { prompt_type, input, cursor_idx, completion_options, selected_option, scroll_offset, .. } = &state.mode {
         render_prompt(f, area, prompt_type, input, *cursor_idx, completion_options, *selected_option, *scroll_offset, state);
+    }
+    
+    //Render context menu LAST so it appears on top of everything
+    if let Some((cx, cy)) = state.context_menu_pos {
+        render_context_menu(f, state, cx, cy);
     }
 }
 
@@ -54,14 +109,17 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
         PromptType::Replace => "Replace",
         PromptType::Command => "Command Palette",
         PromptType::FindForReplace => "Find (Replace)",
+        PromptType::NewFile => "New File",
+        PromptType::NewFolder => "New Folder",
+        PromptType::ContextMenu => "Context Menu",
     };
 
-    // Compact UI for Find/Replace (Top Right)
+    //Compact UI for Find/Replace (Top Right)
     if *prompt_type == PromptType::Find || *prompt_type == PromptType::Replace || *prompt_type == PromptType::FindForReplace {
         let width = 50;
         let height = if *prompt_type == PromptType::Replace || *prompt_type == PromptType::FindForReplace { 9 } else { 7 };
         let x = area.width.saturating_sub(width + 2);
-        let y = 1; // Below status bar? No, status bar is bottom. Top right.
+        let y = 1; //Below status bar? No, status bar is bottom. Top right.
         
         let popup_area = Rect {
             x,
@@ -83,28 +141,28 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
         let inner_area = block.inner(popup_area);
         
         if *prompt_type == PromptType::Replace || *prompt_type == PromptType::FindForReplace {
-             // Layout:
-             // Row 1: Find Input (with toggles)
-             // Row 2: Replace Input
-             // Row 3: Buttons
+             //Layout:
+             //Row 1: Find Input (with toggles)
+             //Row 2: Replace Input
+             //Row 3: Buttons
              
              let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1), // Find
-                    Constraint::Length(1), // Spacer
-                    Constraint::Length(1), // Replace
-                    Constraint::Length(1), // Spacer
-                    Constraint::Length(1), // Buttons
-                    Constraint::Length(1), // Cancel/Exit
+                    Constraint::Length(1), //Find
+                    Constraint::Length(1), //Spacer
+                    Constraint::Length(1), //Replace
+                    Constraint::Length(1), //Spacer
+                    Constraint::Length(1), //Buttons
+                    Constraint::Length(1), //Cancel/Exit
                 ])
                 .split(inner_area);
              
-             // Find Input
+             //Find Input
              let find_text = if *prompt_type == PromptType::FindForReplace { input } else { &state.find_query };
              let find_style = if *prompt_type == PromptType::FindForReplace { Style::default().fg(Color::White) } else { Style::default().fg(Color::Gray) };
              
-             // Toggles
+             //Toggles
              let regex_style = if state.find_regex { Style::default().bg(Color::Blue).fg(Color::White) } else { Style::default().fg(Color::Gray) };
              let case_style = if state.find_case_sensitive { Style::default().bg(Color::Blue).fg(Color::White) } else { Style::default().fg(Color::Gray) };
              
@@ -116,7 +174,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
              ]);
              f.render_widget(Paragraph::new(find_line), chunks[0]);
              
-             // Replace Input
+             //Replace Input
              let replace_text = if *prompt_type == PromptType::Replace { input } else { &state.replace_query };
              let replace_style = if *prompt_type == PromptType::Replace { Style::default().fg(Color::White) } else { Style::default().fg(Color::Gray) };
              
@@ -126,7 +184,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
              ]);
              f.render_widget(Paragraph::new(replace_line), chunks[2]);
              
-             // Buttons
+             //Buttons
              let buttons = Line::from(vec![
                  Span::styled(" [ Prev] ", Style::default().fg(Color::White).bg(Color::Rgb(50, 50, 50))),
                  Span::raw(" "),
@@ -145,7 +203,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
              ]);
              f.render_widget(Paragraph::new(exit_line), chunks[5]);
              
-             // Cursor
+             //Cursor
              if *prompt_type == PromptType::FindForReplace {
                  f.set_cursor_position((inner_area.x + 6 + cursor_idx as u16, inner_area.y));
              } else {
@@ -153,23 +211,23 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
              }
              
         } else if *prompt_type == PromptType::Find {
-             // Find UI with toggles
+             //Find UI with toggles
              let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(1), // Find
-                    Constraint::Length(1), // Spacer
-                    Constraint::Length(1), // Prev/Next
-                    Constraint::Length(1), // Spacer
-                    Constraint::Length(1), // Cancel/Exit
+                    Constraint::Length(1), //Find
+                    Constraint::Length(1), //Spacer
+                    Constraint::Length(1), //Prev/Next
+                    Constraint::Length(1), //Spacer
+                    Constraint::Length(1), //Cancel/Exit
                 ])
                 .split(inner_area);
              
-             // Find Input
+             //Find Input
              let find_text = input;
              let find_style = Style::default().fg(Color::White);
              
-             // Toggles
+             //Toggles
              let regex_style = if state.find_regex { Style::default().bg(Color::Blue).fg(Color::White) } else { Style::default().fg(Color::Gray) };
              let case_style = if state.find_case_sensitive { Style::default().bg(Color::Blue).fg(Color::White) } else { Style::default().fg(Color::Gray) };
              
@@ -178,7 +236,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
                  Span::styled(format!("{:width$}", find_text, width=30), find_style),
                  Span::styled(" 󰑑 ", regex_style),
                  Span::styled("  ", case_style),
-                 Span::styled("  ", Style::default().fg(Color::Gray)), // Toggle Replace (Expand)
+                 Span::styled("  ", Style::default().fg(Color::Gray)), //Toggle Replace (Expand)
              ]);
              f.render_widget(Paragraph::new(find_line), chunks[0]);
 
@@ -207,7 +265,7 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
         return;
     }
 
-    // Center the dialog for others
+    //Center the dialog for others
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -228,11 +286,26 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
     
     let popup_area = horizontal_layout[1];
 
-    // Clear background
+    //Clear background
     f.render_widget(Clear, popup_area);
 
+    //Add buttons to title for file/folder prompts
+    let title_line = if *prompt_type == PromptType::Open {
+        let new_file_icon = "\u{ea7f}";
+        let new_folder_icon = "\u{ea80}";
+        Line::from(vec![
+            Span::raw(title),
+            Span::raw("  "),
+            Span::styled(new_file_icon, Style::default().fg(Color::Rgb(200, 200, 200))),
+            Span::raw(" "),
+            Span::styled(new_folder_icon, Style::default().fg(Color::Rgb(200, 200, 200))),
+        ])
+    } else {
+        Line::from(title)
+    };
+
     let block = Block::default()
-        .title(title)
+        .title(title_line)
         .title_bottom(Line::from(vec![
             Span::raw(" [ "),
             Span::styled("Open", Style::default().fg(Color::White)),
@@ -243,23 +316,23 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
             Span::raw(" ] "),
         ]).alignment(Alignment::Center))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Blue)) // Blue border
-        .style(Style::default().bg(Color::Rgb(30, 30, 30))); // Dark background
+        .border_style(Style::default().fg(Color::Blue)) //Blue border
+        .style(Style::default().bg(Color::Rgb(30, 30, 30))); //Dark background
     
     f.render_widget(block.clone(), popup_area);
 
 
-    // Inner layout for Input and List
+    //Inner layout for Input and List
     let inner_area = block.inner(popup_area);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Input box
-            Constraint::Min(1),    // List
+            Constraint::Length(3), //Input box
+            Constraint::Min(1),    //List
         ])
         .split(inner_area);
 
-    // Input Box
+    //Input Box
     let input_title = match prompt_type {
         PromptType::Command => "Command Palette",
         PromptType::Find => "Find",
@@ -267,14 +340,14 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
         _ => "Search / Path",
     };
     let input_widget = Paragraph::new(input)
-        .style(Style::default().fg(Color::White).bg(Color::Rgb(30, 30, 30))) // #1e1e1e like
+        .style(Style::default().fg(Color::White).bg(Color::Rgb(30, 30, 30))) //#1e1e1e like
         .block(Block::default().borders(Borders::ALL).title(input_title).style(Style::default().bg(Color::Rgb(30, 30, 30))));
     f.render_widget(input_widget, chunks[0]);
 
-    // Cursor in input box
+    //Cursor in input box
     f.set_cursor_position((chunks[0].x + 1 + cursor_idx as u16, chunks[0].y + 1));
 
-    // File List
+    //File List
     let items: Vec<ListItem> = options
         .iter()
         .enumerate()
@@ -332,9 +405,9 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
 }
 
 
-fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect) {
+fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor: bool) {
     let theme = &DARK_THEME;
-    let show_cursor = matches!(state.mode, EditorMode::Normal);
+    let show_cursor = matches!(state.mode, EditorMode::Normal) && set_cursor;
 
     let highlight_matches = state.should_highlight_matches();
     let total_lines = state.buffer.len_lines().max(1);
@@ -699,7 +772,7 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     let main_cursor = &state.cursors[state.main_cursor_idx];
     let (col, line) = state.byte_to_coord(main_cursor.head);
     
-    // Get file name or "[No Name]"
+    //Get file name or "[No Name]"
     let file_name = state.file_path
         .as_ref()
         .and_then(|p| p.file_name())
@@ -708,7 +781,7 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     
     let icon = icons::get_icon(file_name, false);
 
-    // old Format: "filename | Ln X, Col Y | Status Message"
+    //old Format: "filename | Ln X, Col Y | Status Message"
     /*
     let status_text = if !state.input_status_message.is_empty() {
         format!("{} {} | Ln {}, Col {} | {}", icon.symbol, file_name, line + 1, col + 1, state.input_status_message)
@@ -720,13 +793,13 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     let _rounded = "";
     let pointed = "";
     let pointedl = "";
-    // form:
-    // span1: icon + filename [fore white back HBG]
-    // span2: pointed [fore HBG back SHBG]
-    // span3: Ln X, Col Y [fore white back HBG]
-    // span4: pointed [fore HBG back BG]
-    // span5: status message [fore white back BG]
-    // span6: enough spaces [fore  back BG]
+    //form:
+    //span1: icon + filename [fore white back HBG]
+    //span2: pointed [fore HBG back SHBG]
+    //span3: Ln X, Col Y [fore white back HBG]
+    //span4: pointed [fore HBG back BG]
+    //span5: status message [fore white back BG]
+    //span6: enough spaces [fore  back BG]
     let xw = area.width as usize;
 
     let span1 = Span::styled(
@@ -777,4 +850,420 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     ));*/
     
     f.render_widget(status_line, area);
+}
+
+fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
+    let theme = &DARK_THEME;
+    
+    //Get the folder name for the title
+    let folder_name = state.explorer_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("EXPLORER");
+    
+    //Header area (with different background)
+    let header_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    
+    let content_area = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width.saturating_sub(1), //Leave space for border
+        height: area.height.saturating_sub(1),
+    };
+    
+    //Render header with different background and buttons
+    let title_text = format!(" {} ", folder_name.to_uppercase());
+    let title_display_width = unicode_width::UnicodeWidthStr::width(title_text.as_str()) as u16;
+    //Reserve 1 cell for the right border
+    let available = area.width.saturating_sub(1);
+    let padding_len = available.saturating_sub(title_display_width);
+    
+    let header = Line::from(vec![
+        Span::styled(
+            title_text,
+            Style::default()
+                .fg(Color::Rgb(187, 187, 187))
+                .bg(Color::Rgb(60, 60, 60))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " ".repeat(padding_len as usize),
+            Style::default().bg(Color::Rgb(60, 60, 60)),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(header), header_area);
+
+    //Cover the column just before the border with explorer background to avoid stray color
+    if area.width > 0 {
+        let stripe = Rect {
+            x: area.x + area.width - 1,
+            y: area.y,
+            width: 1,
+            height: area.height,
+        };
+        f.render_widget(
+            Block::default().style(Style::default().bg(Color::Rgb(24, 24, 24))),
+            stripe,
+        );
+    }
+    
+    //Draw right border aligned with resize handle (one cell to the right)
+    for y in area.y..area.y + area.height {
+        let border_cell = Rect {
+            x: area.x + area.width,
+            y,
+            width: 1,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new("│").style(Style::default().fg(Color::Rgb(60, 60, 60)).bg(Color::Rgb(24, 24, 24))),
+            border_cell,
+        );
+    }
+    
+    //Fill background
+    let bg = Block::default().style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    f.render_widget(bg, content_area);
+    
+    if state.explorer_entries.is_empty() {
+        let empty_msg = Paragraph::new("No files")
+            .style(Style::default().fg(Color::DarkGray).bg(Color::Rgb(24, 24, 24)))
+            .alignment(Alignment::Center);
+        f.render_widget(empty_msg, content_area);
+        return;
+    }
+    
+    //Calculate visible range
+    let visible_height = content_area.height as usize;
+    
+    //Adjust scroll to keep selected visible
+    let scroll = if state.explorer_selected >= state.explorer_scroll + visible_height {
+        state.explorer_selected.saturating_sub(visible_height - 1)
+    } else if state.explorer_selected < state.explorer_scroll {
+        state.explorer_selected
+    } else {
+        state.explorer_scroll
+    };
+    
+    //Render each entry
+    let mut visual_row = 0;
+    for (i, entry) in state.explorer_entries
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_height)
+    {
+        let y = content_area.y + visual_row as u16;
+        if y >= content_area.y + content_area.height {
+            break;
+        }
+        
+        let indent = "  ".repeat(entry.depth);
+        let (icon, icon_color) = if entry.is_dir {
+            //Get special folder color from icons module
+            let special_icon = icons::get_icon(&entry.name, true);
+            let folder_color = special_icon.color;
+            
+            if entry.expanded {
+                ("󰝰", folder_color) //Open folder icon
+            } else {
+                ("󰉋", folder_color) //Closed folder icon
+            }
+        } else {
+            let file_icon = icons::get_icon(&entry.name, false);
+            (file_icon.symbol, file_icon.color)
+        };
+        
+        let display_name = if entry.is_dir {
+            format!("{}/", entry.name)
+        } else {
+            entry.name.clone()
+        };
+        
+        let is_selected = i == state.explorer_selected;
+        let bg_color = if is_selected {
+            Color::Rgb(62, 68, 81) //VS Code selection blue-ish
+        } else {
+            Color::Rgb(24, 24, 24)
+        };
+        
+        let text_color = if entry.is_dir {
+            Color::Rgb(220, 220, 170) //Folder color
+        } else {
+            theme.fg
+        };
+        
+        //Build the line
+        let line_content = format!("{}{} {}", indent, icon, display_name);
+        let padding = content_area.width.saturating_sub(line_content.width() as u16);
+        
+        let line = Line::from(vec![
+            Span::styled(&indent, Style::default().bg(bg_color)),
+            Span::styled(format!("{} ", icon), Style::default().fg(icon_color).bg(bg_color)),
+            Span::styled(&display_name, Style::default().fg(text_color).bg(bg_color)),
+            Span::styled(" ".repeat(padding as usize), Style::default().bg(bg_color)),
+        ]);
+        
+        let line_area = Rect {
+            x: content_area.x,
+            y,
+            width: content_area.width,
+            height: 1,
+        };
+        
+        f.render_widget(Paragraph::new(line), line_area);
+        visual_row += 1;
+        
+        //Render inline input if active at this position
+        if let EditorMode::InlineInput { ref input, ref cursor_idx, ref input_type, .. } = state.mode {
+            if state.inline_input_at_index == Some(i) && visual_row < visible_height {
+                let input_y = content_area.y + visual_row as u16;
+                if input_y < content_area.y + content_area.height {
+                    let input_indent = if entry.is_dir {
+                        "  ".repeat(entry.depth + 1)
+                    } else {
+                        "  ".repeat(entry.depth)
+                    };
+                    
+                    let icon = match input_type {
+                        crate::state::InlineInputType::NewFile => "\u{ea7f}",
+                        crate::state::InlineInputType::NewFolder => "\u{ea80}",
+                    };
+                    
+                    let line_content = format!("{}{} {}", input_indent, icon, input);
+                    let padding = content_area.width.saturating_sub(line_content.width() as u16);
+                    
+                    let inline_line = Line::from(vec![
+                        Span::styled(&input_indent, Style::default().bg(Color::Rgb(40, 40, 40))),
+                        Span::styled(format!("{} ", icon), Style::default().fg(Color::Rgb(200, 200, 200)).bg(Color::Rgb(40, 40, 40))),
+                        Span::styled(input, Style::default().fg(Color::White).bg(Color::Rgb(40, 40, 40))),
+                        Span::styled(" ".repeat(padding as usize), Style::default().bg(Color::Rgb(40, 40, 40))),
+                    ]);
+                    
+                    let input_line_area = Rect {
+                        x: content_area.x,
+                        y: input_y,
+                        width: content_area.width,
+                        height: 1,
+                    };
+                    
+                    f.render_widget(Paragraph::new(inline_line), input_line_area);
+                    
+                    //Render cursor
+                    let cursor_x = content_area.x + (input_indent.len() + icon.len() + 1 + *cursor_idx) as u16;
+                    f.set_cursor_position((cursor_x, input_y));
+                    
+                    visual_row += 1;
+                }
+            }
+        }
+    }
+}
+
+fn render_terminal(f: &mut Frame, state: &mut EditorState, area: Rect) {
+    let terminal_bg = Color::Rgb(30, 30, 30);
+    let tab_bg = Color::Rgb(45, 45, 45);
+    let active_tab_bg = Color::Rgb(30, 30, 30);
+    let border_color = Color::Rgb(60, 60, 60);
+    
+    //Top border
+    let border_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    
+    //Tab bar area
+    let tab_area = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: 1,
+    };
+    
+    //Content area
+    let content_area = Rect {
+        x: area.x,
+        y: area.y + 2,
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    
+    //Render border
+    let border_line = "─".repeat(area.width as usize);
+    f.render_widget(
+        Paragraph::new(border_line).style(Style::default().fg(border_color).bg(terminal_bg)),
+        border_area,
+    );
+    
+    //Render tab bar
+    let mut tab_spans = Vec::new();
+    
+    //TERMINAL label
+    tab_spans.push(Span::styled(" TERMINAL ", Style::default().fg(Color::Rgb(187, 187, 187)).bg(tab_bg).add_modifier(Modifier::BOLD)));
+    tab_spans.push(Span::styled(" ", Style::default().bg(tab_bg)));
+    
+    //Tabs
+    for (i, tab) in state.terminal_tabs.iter().enumerate() {
+        let is_active = i == state.terminal_active_tab;
+        let bg = if is_active { active_tab_bg } else { tab_bg };
+        let fg = if is_active { Color::White } else { Color::Rgb(150, 150, 150) };
+        
+        tab_spans.push(Span::styled(" ", Style::default().bg(tab_bg)));
+        tab_spans.push(Span::styled(
+            format!(" {} ", tab.title),
+            Style::default().fg(fg).bg(bg),
+        ));
+        //Close button for each tab (only show if more than one tab)
+        if state.terminal_tabs.len() > 1 {
+            tab_spans.push(Span::styled(
+                " × ",
+                Style::default().fg(Color::Rgb(150, 150, 150)).bg(bg),
+            ));
+        }
+    }
+    
+    //Add new tab button
+    tab_spans.push(Span::styled(" ", Style::default().bg(tab_bg)));
+    tab_spans.push(Span::styled(
+        " + ",
+        Style::default().fg(Color::Rgb(150, 150, 150)).bg(tab_bg),
+    ));
+    
+    //Fill rest of tab bar
+    let used_width: usize = tab_spans.iter().map(|s| s.content.width()).sum();
+    let remaining = area.width.saturating_sub(used_width as u16) as usize;
+    tab_spans.push(Span::styled(" ".repeat(remaining), Style::default().bg(tab_bg)));
+    
+    f.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
+    
+    //Background for content
+    f.render_widget(
+        Block::default().style(Style::default().bg(terminal_bg)),
+        content_area,
+    );
+    
+    if content_area.height < 1 {
+        return;
+    }
+
+    //Resize PTY and process output into the screen buffer
+    state.terminal_resize(content_area.width, content_area.height);
+    state.terminal_process_output(content_area.width, content_area.height);
+
+    let tab = match state.terminal_tabs.get(state.terminal_active_tab) {
+        Some(t) => t,
+        None => return,
+    };
+
+    let screen_lines = tab.screen.as_lines();
+    let visible = content_area.height as usize;
+    let mut output_lines: Vec<Line> = Vec::with_capacity(visible);
+
+    for row in 0..visible.min(screen_lines.len()) {
+        let mut spans: Vec<Span> = Vec::new();
+        let mut buf = String::new();
+        let mut current_style: Option<(Color, Color, bool)> = None;
+        for cell in &screen_lines[row] {
+            let style_key = (cell.fg, cell.bg, cell.bold);
+            if current_style == Some(style_key) {
+                buf.push(cell.ch);
+            } else {
+                if let Some((fg, bg, bold)) = current_style {
+                    let mut st = Style::default().fg(fg).bg(bg);
+                    if bold { st = st.add_modifier(Modifier::BOLD); }
+                    spans.push(Span::styled(buf.clone(), st));
+                }
+                buf.clear();
+                buf.push(cell.ch);
+                current_style = Some(style_key);
+            }
+        }
+        if let Some((fg, bg, bold)) = current_style {
+            let mut st = Style::default().fg(fg).bg(bg);
+            if bold { st = st.add_modifier(Modifier::BOLD); }
+            spans.push(Span::styled(buf, st));
+        }
+        output_lines.push(Line::from(spans));
+    }
+
+    let output = Paragraph::new(output_lines)
+        .style(Style::default().bg(terminal_bg));
+    f.render_widget(output, content_area);
+
+    //Position cursor inside terminal when focused
+    if state.terminal_focused {
+        let cx = content_area.x + tab.screen.cursor_x.min(content_area.width.saturating_sub(1));
+        let cy = content_area.y + tab.screen.cursor_y.min(content_area.height.saturating_sub(1));
+        f.set_cursor_position((cx, cy));
+    }
+}
+
+fn render_context_menu(f: &mut Frame, state: &EditorState, x: u16, y: u16) {
+    let items = state.context_menu_items();
+    let selected = state.context_menu_selected.unwrap_or(0);
+    
+    let max_label_width = items.iter().map(|i| i.label.len()).max().unwrap_or(10);
+    let menu_width = (max_label_width + 6) as u16; //icon + space + label + padding
+    let menu_height = items.len() as u16 + 2; //+2 for borders
+    
+    //Ensure menu fits on screen
+    let area = f.area();
+    let menu_x = x.min(area.width.saturating_sub(menu_width));
+    let menu_y = y.min(area.height.saturating_sub(menu_height));
+    
+    let menu_area = Rect {
+        x: menu_x,
+        y: menu_y,
+        width: menu_width,
+        height: menu_height,
+    };
+    
+    //Clear and draw border
+    f.render_widget(Clear, menu_area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Rgb(100, 100, 100)))
+        .style(Style::default().bg(Color::Rgb(40, 40, 40)));
+    f.render_widget(block.clone(), menu_area);
+    
+    let inner = block.inner(menu_area);
+    
+    //Render menu items
+    for (i, item) in items.iter().enumerate() {
+        if i >= inner.height as usize {
+            break;
+        }
+        
+        let item_y = inner.y + i as u16;
+        let item_area = Rect {
+            x: inner.x,
+            y: item_y,
+            width: inner.width,
+            height: 1,
+        };
+        
+        let is_selected = i == selected;
+        let bg = if is_selected { Color::Rgb(60, 60, 60) } else { Color::Rgb(40, 40, 40) };
+        let fg = if is_selected { Color::White } else { Color::Rgb(200, 200, 200) };
+        
+        let line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(item.icon, Style::default().fg(fg).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(item.label, Style::default().fg(fg).bg(bg)),
+            Span::styled(
+                " ".repeat(inner.width.saturating_sub((item.icon.len() + item.label.len() + 2) as u16) as usize),
+                Style::default().bg(bg)
+            ),
+        ]);
+        
+        f.render_widget(Paragraph::new(line), item_area);
+    }
 }

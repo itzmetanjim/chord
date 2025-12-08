@@ -35,7 +35,7 @@ pub enum SelectionScope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Quit,
-    ForceQuit, // Quit without saving
+    ForceQuit,
     Save,
     SaveAs,
     Open,
@@ -43,65 +43,77 @@ pub enum Action {
     Undo,
     Redo,
     
-    // Clipboard
+
     Copy,
     Cut,
     Paste,
     
-    // Navigation
+
     Move(Motion, Direction),
     
-    // Selection
+
     Select(Motion, Direction),
     SelectTextObject(TextObject, SelectionScope),
     SelectAll,
     ClearSelection,
     
-    // Editing
+
     InsertChar(char),
     InsertNewline,
-    Delete(Motion, Direction), // e.g. Delete Char Backward (Backspace)
-    DeleteTextObject(TextObject, SelectionScope), // M-Backspace
+    Delete(Motion, Direction),
+    DeleteTextObject(TextObject, SelectionScope),
     
-    // Block Selection
+
     BlockSelect(Motion, Direction),
     
-    // Multi-Cursor
-    AddCursor(Motion, Direction), // M-S-Up/Down
-    SelectNextOccurrence, // C-d
-    UndoLastCursor, // C-u
+
+    AddCursor(Motion, Direction),
+    SelectNextOccurrence,
+    UndoLastCursor,
     
-    // Advanced Motions
-    FindChar(Direction), // M-f, M-C-f
-    SelectToChar(Direction), // M-S-f, M-S-C-f
-    Leap, // M-j
-    LeapSelect, // M-S-j
+
+    FindChar(Direction),
+    SelectToChar(Direction),
+    Leap,
+    LeapSelect, //M-S-j
     
-    // Transformations
-    Surround, // M-s
-    ForceIndent, // M-o
-    ForceDedent, // M-S-o
-    InsertTab, // Tab
-    Dedent, // S-Tab
-    Repeat, // M-.
+    //Transformations
+    Surround, //M-s
+    ForceIndent, //M-o
+    ForceDedent, //M-S-o
+    InsertTab, //Tab
+    Dedent, //S-Tab
+    Repeat, //M-.
     
-    // UI
+    //UI
     EnterCountMode,
     CommandPalette,
-    Redraw, // C-l
+    Redraw, //C-l
     PromptCancel,
     PromptExit,
     
-    // Debug
+
     Debug(String),
     
-    // Search
+
     OpenFind,
     OpenReplace,
     RepeatFind,
     RepeatFindReverse,
     
-    // Toggles
+
     ToggleFileExplorer,
     ToggleTerminal,
+
+
+    NewFile,
+    NewFolder,
+    DeleteSelection,
+    CopyPath,
+    CopySelection,
+    CutSelection,
+    PasteSelection,
+    OpenInExternal,
+    ExplorerReload,
+    ExplorerCollapse,
 }

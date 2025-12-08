@@ -11,8 +11,9 @@ C-q                 : Quit Application
 C-s                 : Save File
 C-S-s               : Save As (Prompt with file browser)
 C-o                 : Open File (Prompt with file browser)
-C-h                 : Help (Show shortcuts in status bar)
+F1                  : Help (Show shortcuts in status bar)
 C-Space             : Cancel / Clear Selection / Clear Multi cursor 
+Esc                 : Cancel / Clear Selection
 C-l                 : Redraw Screen (Force UI refresh)
 M-m                 : Command Palette / Menu
 F2                  : Enter Count Mode (Type digits after this, e.g. "10")
@@ -113,6 +114,7 @@ C-u                 : Undo Last Cursor (Remove most recently added)
 Backspace           : Delete Char Backward
 Del                 : Delete Char Forward
 C-Backspace         : Delete Word Backward (Standard)
+C-h                 : Delete Word Backward (Alternative, same as C-Backspace)
 C-Del               : Delete Word Forward (Standard)
 
 M-Backspace         : Delete Entire Word Object (Deletes whole word under cursor)
@@ -133,11 +135,31 @@ M-shift-dot         : Repeat prev
 
 # 9. SEARCH UI
 C-f                 : Open Find Bar
-C-h                 : Open Replace Bar
+C-r                 : Open Replace Bar
 Enter in find       : Go to the editor
 Esc in find         : [IMPORTANT] Cancel find, go back to where you started
-M-z                 : Repeat find
+M-z                 : Repeat Find (Next Match)
+M-S-z               : Repeat Find Reverse (Previous Match)
 
-# 10 others
-M-m f               : File explorer toggle
-C-`                 : Terminal toggle
+# 10. PANELS & UI
+C-e                 : Toggle File Explorer Sidebar
+F4                  : Toggle File Explorer Sidebar (Fallback)
+C-`                 : Toggle Terminal Panel
+C-S-2               : Toggle Terminal Panel (C-` alternative)
+F3                  : Toggle Terminal Panel (Fallback)
+
+# File Explorer (Mouse):
+Click file          : Select (first click), Open (second click)
+Click folder        : Select (first click), Expand/Collapse (second click)
+Scroll              : Navigate entries
+
+# Terminal (when focused):
+Click terminal      : Focus terminal for input
+Click tab           : Switch to that terminal tab
+Click tab × button  : Close terminal tab
+Click + button      : Create new terminal tab
+Type                : Enter command
+Enter               : Execute command
+Esc                 : Unfocus terminal (return to editor)
+C-`/F3              : Toggle terminal
+Type command + Enter: Execute command
