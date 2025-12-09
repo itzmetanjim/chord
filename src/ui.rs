@@ -1016,7 +1016,7 @@ fn render_status_line(f: &mut Frame, state: &EditorState, area: Rect) {
     f.render_widget(status_line, area);
 }
 
-fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
+fn render_file_explorer(f: &mut Frame, state: &mut EditorState, area: Rect) {
     let theme = &DARK_THEME;
     
     //Get the folder name for the title
@@ -1105,7 +1105,7 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
     //Calculate visible range
     let visible_height = content_area.height as usize;
     
-    //Adjust scroll to keep selected visible
+    //Adjust scroll to keep selected visible and persist it for input hit-testing
     let scroll = if state.explorer_selected >= state.explorer_scroll + visible_height {
         state.explorer_selected.saturating_sub(visible_height - 1)
     } else if state.explorer_selected < state.explorer_scroll {
@@ -1113,6 +1113,7 @@ fn render_file_explorer(f: &mut Frame, state: &EditorState, area: Rect) {
     } else {
         state.explorer_scroll
     };
+    state.explorer_scroll = scroll;
     
     //Render each entry
     let mut visual_row = 0;
