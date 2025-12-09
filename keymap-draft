@@ -87,27 +87,32 @@ M-S-y               : Select Indent Block (Around: Content + Parent line)
 
 M-l                 : Select Line (Inner: Text content only)
 M-S-l               : Select Line (Around: Text content + Newline char)
+M-=                 : Expand Selection (Word -> call -> line -> block -> function)
+M--                 : Shrink Selection
 
 # 7. ADVANCED SELECTION (Block & Multi-Cursor)
 #    Rule: Ctrl snaps to Word boundaries.
-M-Right             : Block Select Right (Column Mode)
-M-Left              : Block Select Left (Column Mode)
-M-Up                : Block Select Up (Column Mode)
-M-Down              : Block Select Down (Column Mode)
+M-S-Right             : Block Select Right (Column Mode)
+M-S-Left              : Block Select Left (Column Mode)
+M-S-Up                : Block Select Up (Column Mode)
+M-S-Down              : Block Select Down (Column Mode)
 
-M-C-Right           : Block Select Word Right (Snaps to next word end)
-M-C-Left            : Block Select Word Left (Snaps to prev word start)
-M-C-Up              : Block Select Word/paragraph Up (Extends block by word bounds)
-M-C-Down            : Block Select Word/paragraph Down (Extends block by word bounds)
+M-S-C-Right           : Block Select Word Right (Snaps to next word end)
+M-S-C-Left            : Block Select Word Left (Snaps to prev word start)
+M-S-C-Up              : Block Select Word/paragraph Up (Extends block by word bounds)
+M-S-C-Down            : Block Select Word/paragraph Down (Extends block by word bounds)
+
 While in block select, other motions also should work.
 Example: To delete all these block select shortcuts, go to the M-Right line, press `M-C-Down C-Down (or M-C-Down again) Shift-End Backspace`
 
-M-S-Up              : Add Cursor Up (Same Column)
-M-S-Down            : Add Cursor Down (Same Column)
-M-S-C-Up            : Add Cursor Up (Snaps to Word Start on prev line)
-M-S-C-Down          : Add Cursor Down (Snaps to Word Start on next line)
+M-Up              : Add Cursor Up (Same Column)
+M-Down            : Add Cursor Down (Same Column)
+M-C-Up            : Add Cursor Up (Snaps to Word Start on prev line)
+M-C-Down          : Add Cursor Down (Snaps to Word Start on next line)
+M-click           : Add Cursor at Clicked Place
 
 C-d                 : Select Next Occurrence (Add cursor at next match)
+C-k                 : Skip Next Occurrence (Drop current selection, move to next match)
 C-u                 : Undo Last Cursor (Remove most recently added)
 
 # 8. EDITING & TRANSFORMATION
@@ -120,9 +125,13 @@ C-Del               : Delete Word Forward (Standard)
 M-Backspace         : Delete Entire Word Object (Deletes whole word under cursor)
 M-s                 : Surround Selection (Input char -> Wrap selection) with xml tag or brackets or anything else
 Example: do `M-w M-s <strong> Enter` to wrap in strong tags (with correct closing). `( [ { <` etc automatically gets the correct closings as well. 
+M-s (no selection) : Select inside surrounding pair/quote specified by next key (inner)
+M-S-s (no selection): Select surrounding including delimiters specified by next key (around)
 
 M-o                 : Force Indent Line/Selection
 M-S-o               : Force Dedent Line/Selection
+M-[                 : Move current line up
+M-]                 : Move current line down
 
 Tab                 : Insert Tab / Indent (Behavior depends on context)
 S-Tab               : Dedent

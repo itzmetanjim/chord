@@ -80,6 +80,7 @@ pub enum Action {
     
     //Transformations
     Surround, //M-s
+    SurroundSelectOuter, //M-S-s select surrounding incl delimiters
     ForceIndent, //M-o
     ForceDedent, //M-S-o
     InsertTab, //Tab
@@ -101,10 +102,21 @@ pub enum Action {
     OpenReplace,
     RepeatFind,
     RepeatFindReverse,
+    SkipNextOccurrence,
+    ExpandSelection,
+    ShrinkSelection,
+    MoveLineUp,
+    MoveLineDown,
     
 
     ToggleFileExplorer,
     ToggleTerminal,
+
+    NextTab,
+    PrevTab,
+    ConfirmSave,
+    ConfirmDontSave,
+    ConfirmCancel,
 
 
     NewFile,

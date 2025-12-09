@@ -9,7 +9,9 @@ use crate::state::{EditorState, EditorMode, PromptType, TAB_WIDTH};
 use crate::icons;
 use crate::theme::{DARK_THEME, Theme};
 use crate::highlight;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthStr, UnicodeWidthChar};
+
+const TAB_BAR_HEIGHT: u16 = 1;
 
 pub fn draw(f: &mut Frame, state: &mut EditorState) {
     let area = f.area();
@@ -18,10 +20,14 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
     let bg_block = Block::default().style(Style::default().bg(DARK_THEME.bg));
     f.render_widget(bg_block, area);
 
-    //Calculate layout based on visible panels
+    //Tab bar at top
+    let tab_area = Rect { x: area.x, y: area.y, width: area.width, height: TAB_BAR_HEIGHT.min(area.height) };
+
+    //Calculate layout based on visible panels below tab bar
     let mut main_x = area.x;
     let mut main_width = area.width;
-    let mut main_height = area.height.saturating_sub(1); //Reserve 1 for status bar
+    let mut main_height = area.height.saturating_sub(tab_area.height).saturating_sub(1); //Reserve 1 for status bar
+    let main_y = area.y + tab_area.height;
     
     //File explorer on the left
     let explorer_area = if state.show_file_explorer {
@@ -33,7 +39,7 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
         main_width = main_width.saturating_sub(width);
         Some(Rect {
             x: area.x,
-            y: area.y,
+            y: main_y,
             width,
             height: main_height,
         })
@@ -50,7 +56,7 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
         main_height = main_height.saturating_sub(height);
         Some(Rect {
             x: main_x,
-            y: area.y + main_height,
+            y: main_y + main_height,
             width: main_width,
             height,
         })
@@ -61,7 +67,7 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
     //Editor area (what remains)
     let editor_area = Rect {
         x: main_x,
-        y: area.y,
+        y: main_y,
         width: main_width,
         height: main_height,
     };
@@ -72,6 +78,8 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
         width: area.width,
         height: 1,
     };
+
+    render_tab_bar(f, state, tab_area);
     
     //Render file explorer if visible
     if let Some(explorer_rect) = explorer_area {
@@ -92,6 +100,11 @@ pub fn draw(f: &mut Frame, state: &mut EditorState) {
     //Render Prompt if active
     if let EditorMode::Prompt { prompt_type, input, cursor_idx, completion_options, selected_option, scroll_offset, .. } = &state.mode {
         render_prompt(f, area, prompt_type, input, *cursor_idx, completion_options, *selected_option, *scroll_offset, state);
+    }
+
+    //Unsaved changes dialog
+    if let EditorMode::ConfirmUnsaved { tab_index } = state.mode {
+        render_unsaved_dialog(f, area, state, tab_index);
     }
     
     //Render context menu LAST so it appears on top of everything
@@ -404,6 +417,57 @@ fn render_prompt(f: &mut Frame, area: Rect, prompt_type: &PromptType, input: &st
     f.render_stateful_widget(list, chunks[1], &mut list_state);
 }
 
+fn render_unsaved_dialog(f: &mut Frame, area: Rect, state: &EditorState, tab_index: usize) {
+    let width: u16 = 64;
+    let height: u16 = 7;
+    let x = area.x + (area.width.saturating_sub(width)) / 2;
+    let y = area.y + (area.height.saturating_sub(height)) / 2;
+    let popup = Rect { x, y, width, height };
+    let theme = &DARK_THEME;
+
+    f.render_widget(Clear, popup);
+
+    let title = "Unsaved Changes!";
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Red))
+        .style(Style::default().bg(Color::Rgb(25, 25, 25)));
+    f.render_widget(block.clone(), popup);
+    let inner = block.inner(popup);
+
+    let filename = state.tab_display_name(tab_index);
+    let msg = format!("Do you want to save the changes to {}?", filename);
+    let sub = "Your changes will be lost if you don't save them.";
+
+    let save_lbl = "  [Save]  ";
+    let dont_lbl = "  [Don't Save]  ";
+    let cancel_lbl = "  [Cancel]  ";
+    let gap = 2usize;
+    let total_btn_len = save_lbl.len() + dont_lbl.len() + cancel_lbl.len() + gap * 2;
+    let start_pad = inner.width as usize / 2usize;
+    let start_pad = start_pad.saturating_sub(total_btn_len / 2);
+    let button_line = format!(
+        "{pad}{save}{gap1}{dont}{gap2}{cancel}",
+        pad = " ".repeat(start_pad),
+        save = save_lbl,
+        gap1 = " ".repeat(gap),
+        dont = dont_lbl,
+        gap2 = " ".repeat(gap),
+        cancel = cancel_lbl,
+    );
+
+    let text = vec![
+        Line::from(Span::styled(msg, Style::default().fg(theme.fg))),
+        Line::from(Span::styled(sub, Style::default().fg(Color::Gray))),
+        Line::from(Span::raw("")),
+        Line::from(Span::styled(button_line, Style::default().fg(Color::White))),
+    ];
+
+    let paragraph = Paragraph::new(text).alignment(Alignment::Left);
+    f.render_widget(paragraph, inner);
+}
+
 
 fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor: bool) {
     let theme = &DARK_THEME;
@@ -427,31 +491,28 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
     let cursor_line = state.buffer.byte_to_line(main_cursor_head);
     let cursor_wrap = state.wrap_index_for_byte(cursor_line, main_cursor_head, content_width);
 
-    if cursor_line < state.scroll_line
-        || (cursor_line == state.scroll_line && cursor_wrap < state.scroll_wrap)
-    {
+    //If the cursor is outside the current viewport, jump scroll to it immediately
+    let (top_line, top_wrap) = (state.scroll_line, state.scroll_wrap);
+    let (bottom_line, bottom_wrap) = state.advance_visual_position(
+        top_line,
+        top_wrap,
+        visible_rows.saturating_sub(1),
+        content_width,
+    );
+    let cursor_above = cursor_line < top_line || (cursor_line == top_line && cursor_wrap < top_wrap);
+    let cursor_below = cursor_line > bottom_line || (cursor_line == bottom_line && cursor_wrap > bottom_wrap);
+    if cursor_above || cursor_below {
         state.scroll_line = cursor_line;
         state.scroll_wrap = cursor_wrap;
-    } else {
-        let (bottom_line, bottom_wrap) = state.advance_visual_position(
-            state.scroll_line,
-            state.scroll_wrap,
-            visible_rows.saturating_sub(1),
-            content_width,
-        );
-        if cursor_line > bottom_line
-            || (cursor_line == bottom_line && cursor_wrap > bottom_wrap)
-        {
-            let (new_line, new_wrap) = state.retreat_visual_position(
-                cursor_line,
-                cursor_wrap,
-                visible_rows.saturating_sub(1),
-                content_width,
-            );
-            state.scroll_line = new_line;
-            state.scroll_wrap = new_wrap;
-        }
+        state.clamp_scroll_position(content_width);
     }
+
+    let (_bottom_line, _bottom_wrap) = state.advance_visual_position(
+        state.scroll_line,
+        state.scroll_wrap,
+        visible_rows.saturating_sub(1),
+        content_width,
+    );
 
     let segments = collect_visible_segments(state, content_width, visible_rows, total_lines);
     let visible_ranges: Vec<_> = segments
@@ -459,6 +520,9 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
         .filter(|seg| seg.start_byte < seg.end_byte)
         .map(|seg| seg.start_byte..seg.end_byte)
         .collect();
+    //Persist visible ranges for modes like leap
+    state.visible_ranges = visible_ranges.clone();
+
     let highlight_spans: Vec<crate::highlight::HighlightSpan> =
         state
             .highlight
@@ -469,6 +533,12 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
     let mut selected_ranges = Vec::new();
     let mut current_match_line: Option<usize> = None;
     let mut line_start_byte = 0;
+    let leap_active = state.leap_active;
+    let leap_hits: std::collections::HashSet<usize> = if leap_active {
+        state.leap_targets.iter().copied().collect()
+    } else {
+        Default::default()
+    };
 
     for (screen_row, segment) in segments.iter().enumerate() {
         if Some(segment.line_idx) != current_match_line {
@@ -541,6 +611,13 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
                 }
             }
 
+            let mut is_leap = false;
+            if leap_active && !is_selected && !is_match {
+                if leap_hits.contains(&current_byte_idx) {
+                    is_leap = true;
+                }
+            }
+
             let mut is_secondary_cursor = false;
             if show_cursor {
                 for (i, cursor) in state.cursors.iter().enumerate() {
@@ -569,6 +646,8 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
 
             if is_secondary_cursor {
                 style = Style::default().bg(theme.cursor_fg).fg(theme.bg);
+            } else if is_leap {
+                style = Style::default().bg(Color::Rgb(80, 70, 40)).fg(theme.fg);
             } else if is_match {
                 style = Style::default()
                     .bg(theme.find_highlight_bg)
@@ -664,6 +743,10 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
                 .unwrap_or((0, cursor_line_slice.len_bytes()));
             let wrap_start_byte = cursor_line_start + wrap_start;
             let cursor_rel = main_cursor_head.saturating_sub(wrap_start_byte);
+            let max_rel = cursor_line_slice
+                .len_bytes()
+                .saturating_sub(wrap_start);
+            let cursor_rel = cursor_rel.min(max_rel);
             let slice = cursor_line_slice.byte_slice(wrap_start..wrap_start + cursor_rel);
             let mut visual_col = 0;
             for c in slice.chars() {
@@ -678,6 +761,87 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
             f.set_cursor_position((area.x + screen_x, area.y + screen_y));
         }
     }
+}
+
+fn render_tab_bar(f: &mut Frame, state: &mut EditorState, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let theme = &DARK_THEME;
+    state.ensure_active_tab_visible(area.width);
+    let layout = state.tab_layout(area.width);
+    let titles = state.tab_titles();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut cursor: u16 = 0;
+
+    //Left button
+    if layout.buttons_width > 0 {
+        let style = if layout.left_overflow {
+            Style::default().bg(theme.status_bar_bg).fg(theme.fg)
+        } else {
+            Style::default().bg(theme.status_bar_bg).fg(Color::DarkGray)
+        };
+        spans.push(Span::styled("< ", style));
+        cursor = 2;
+    }
+
+    for tab in layout.tabs {
+        let idx = tab.index;
+        let active = idx == state.active_tab_index;
+        let style = if active {
+            Style::default().bg(theme.status_bar_hbg).fg(theme.bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(theme.status_bar_bg).fg(theme.fg)
+        };
+        let start = tab.start_x;
+        if start > cursor {
+            spans.push(Span::raw(" ".repeat((start - cursor) as usize)));
+            cursor = start;
+        }
+        if let Some(title) = titles.get(idx) {
+            let label = format!(" {} × ", title);
+            let mut skipped = 0u16;
+            let mut rendered = String::new();
+            let target_width = tab.visible_width as usize;
+            for ch in label.chars() {
+                let cw = ch.width().unwrap_or(1) as u16;
+                if skipped < tab.hidden_left {
+                    skipped = skipped.saturating_add(cw);
+                    continue;
+                }
+                let current_w = unicode_width::UnicodeWidthStr::width(rendered.as_str());
+                if current_w + cw as usize > target_width {
+                    break;
+                }
+                rendered.push(ch);
+            }
+            let current_w = unicode_width::UnicodeWidthStr::width(rendered.as_str());
+            if current_w < target_width {
+                rendered.push_str(&" ".repeat(target_width - current_w));
+            }
+            spans.push(Span::styled(rendered, style));
+            cursor = tab.end_x;
+        }
+    }
+
+    //Right button
+    if layout.buttons_width > 0 {
+        let right_start = 2 + layout.scrollable_width;
+        if right_start > cursor {
+            spans.push(Span::raw(" ".repeat((right_start - cursor) as usize)));
+        }
+        let style = if layout.right_overflow {
+            Style::default().bg(theme.status_bar_bg).fg(theme.fg)
+        } else {
+            Style::default().bg(theme.status_bar_bg).fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(" >", style));
+    }
+
+    let line = Line::from(spans);
+    let block = Block::default().style(Style::default().bg(theme.status_bar_bg));
+    let paragraph = Paragraph::new(line).block(block);
+    f.render_widget(paragraph, area);
 }
 
 struct VisualSegment {

@@ -4,6 +4,8 @@ use ratatui::layout::{Rect, Layout, Constraint, Direction as LayoutDirection};
 use crate::actions::{Action, Direction, Motion, SelectionScope, TextObject};
 use crate::state::{EditorState, EditorMode, PanelDrag};
 
+const TAB_BAR_HEIGHT: u16 = 1;
+
 pub fn get_action(key: KeyEvent) -> Option<Action> {
     match key.code {
         //1. SYSTEM & META
@@ -38,8 +40,8 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
             KeyModifiers::CONTROL => Some(Action::Move(Motion::Word, Direction::Right)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Char, Direction::Right)),
             m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::Word, Direction::Right)),
-            KeyModifiers::ALT => Some(Action::BlockSelect(Motion::Char, Direction::Right)),
-            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Word, Direction::Right)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::BlockSelect(Motion::Char, Direction::Right)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Word, Direction::Right)),
             _ => None,
         },
         KeyCode::Left => match key.modifiers {
@@ -47,8 +49,8 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
             KeyModifiers::CONTROL => Some(Action::Move(Motion::Word, Direction::Left)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Char, Direction::Left)),
             m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::Word, Direction::Left)),
-            KeyModifiers::ALT => Some(Action::BlockSelect(Motion::Char, Direction::Left)),
-            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Word, Direction::Left)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::BlockSelect(Motion::Char, Direction::Left)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Word, Direction::Left)),
             _ => None,
         },
         KeyCode::Up => match key.modifiers {
@@ -56,10 +58,10 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
             KeyModifiers::CONTROL => Some(Action::Move(Motion::Paragraph, Direction::Up)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Up)),
             m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::Paragraph, Direction::Up)),
-            KeyModifiers::ALT => Some(Action::BlockSelect(Motion::Line, Direction::Up)),
-            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Paragraph, Direction::Up)),
-            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::AddCursor(Motion::Line, Direction::Up)),
-            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::AddCursor(Motion::Word, Direction::Up)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::BlockSelect(Motion::Line, Direction::Up)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Paragraph, Direction::Up)),
+            KeyModifiers::ALT => Some(Action::AddCursor(Motion::Line, Direction::Up)),
+            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::AddCursor(Motion::Word, Direction::Up)),
             _ => None,
         },
         KeyCode::Down => match key.modifiers {
@@ -67,10 +69,10 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
             KeyModifiers::CONTROL => Some(Action::Move(Motion::Paragraph, Direction::Down)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Line, Direction::Down)),
             m if m == KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::Select(Motion::Paragraph, Direction::Down)),
-            KeyModifiers::ALT => Some(Action::BlockSelect(Motion::Line, Direction::Down)),
-            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Paragraph, Direction::Down)),
-            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::AddCursor(Motion::Line, Direction::Down)),
-            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::AddCursor(Motion::Word, Direction::Down)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Action::BlockSelect(Motion::Line, Direction::Down)),
+            m if m == KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL => Some(Action::BlockSelect(Motion::Paragraph, Direction::Down)),
+            KeyModifiers::ALT => Some(Action::AddCursor(Motion::Line, Direction::Down)),
+            m if m == KeyModifiers::ALT | KeyModifiers::CONTROL => Some(Action::AddCursor(Motion::Word, Direction::Down)),
             _ => None,
         },
         
@@ -92,11 +94,13 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::PageUp => match key.modifiers {
             KeyModifiers::NONE => Some(Action::Move(Motion::Page, Direction::Backward)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Page, Direction::Backward)),
+            KeyModifiers::CONTROL => Some(Action::PrevTab),
             _ => None,
         },
         KeyCode::PageDown => match key.modifiers {
             KeyModifiers::NONE => Some(Action::Move(Motion::Page, Direction::Forward)),
             KeyModifiers::SHIFT => Some(Action::Select(Motion::Page, Direction::Forward)),
+            KeyModifiers::CONTROL => Some(Action::NextTab),
             _ => None,
         },
 
@@ -124,6 +128,7 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
 
         //7. ADVANCED SELECTION
         KeyCode::Char('d') if key.modifiers == KeyModifiers::CONTROL => Some(Action::SelectNextOccurrence),
+        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => Some(Action::SkipNextOccurrence),
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => Some(Action::UndoLastCursor),
 
         //8. EDITING & TRANSFORMATION
@@ -147,12 +152,17 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         },
         
         KeyCode::Char('s') if key.modifiers == KeyModifiers::ALT => Some(Action::Surround),
+        KeyCode::Char('S') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::SurroundSelectOuter),
+        KeyCode::Char('=') if key.modifiers == KeyModifiers::ALT => Some(Action::ExpandSelection),
+        KeyCode::Char('-') if key.modifiers == KeyModifiers::ALT => Some(Action::ShrinkSelection),
         KeyCode::Char('o') if key.modifiers == KeyModifiers::ALT => Some(Action::ForceIndent),
         KeyCode::Char('O') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::ForceDedent),
         //Fallback
         KeyCode::Char('o') if key.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT) => Some(Action::ForceDedent),
         KeyCode::Char('.') if key.modifiers == KeyModifiers::ALT => Some(Action::Repeat),
         KeyCode::Char('>') if key.modifiers == KeyModifiers::ALT => Some(Action::Repeat),
+        KeyCode::Char('[') if key.modifiers == KeyModifiers::ALT => Some(Action::MoveLineUp),
+        KeyCode::Char(']') if key.modifiers == KeyModifiers::ALT => Some(Action::MoveLineDown),
 
         //9. SEARCH UI
         KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => Some(Action::OpenFind),
@@ -172,12 +182,166 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
 }
 
 pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState, area: Rect) {
-    use crossterm::event::{MouseEventKind, MouseButton};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     
     use crate::state::PromptType;
     
     let mx = mouse.column;
     let my = mouse.row;
+
+    if let EditorMode::ConfirmUnsaved { .. } = state.mode {
+        let width: u16 = 64;
+        let height: u16 = 7;
+        let x = area.x + (area.width.saturating_sub(width)) / 2;
+        let y = area.y + (area.height.saturating_sub(height)) / 2;
+        let popup = Rect { x, y, width, height };
+        let inner = Rect {
+            x: popup.x + 1,
+            y: popup.y + 1,
+            width: popup.width.saturating_sub(2),
+            height: popup.height.saturating_sub(2),
+        };
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            //Buttons are on line 3 inside inner
+            if my == inner.y + 3 {
+                let save_lbl = "  [Save]  ";
+                let dont_lbl = "  [Don't Save]  ";
+                let cancel_lbl = "  [Cancel]  ";
+                let gap = 2usize;
+                let total_btn_len = save_lbl.len() + dont_lbl.len() + cancel_lbl.len() + gap * 2;
+                let start_pad = inner.width as usize / 2usize;
+                let start_pad = start_pad.saturating_sub(total_btn_len / 2) as u16;
+                let save_start = inner.x + start_pad;
+                let save_end = save_start + save_lbl.len() as u16;
+                let dont_start = save_end + gap as u16;
+                let dont_end = dont_start + dont_lbl.len() as u16;
+                let cancel_start = dont_end + gap as u16;
+                let cancel_end = cancel_start + cancel_lbl.len() as u16;
+
+                if mx >= save_start && mx < save_end {
+                    state.handle_action(crate::actions::Action::ConfirmSave);
+                    return;
+                }
+                if mx >= dont_start && mx < dont_end {
+                    state.handle_action(crate::actions::Action::ConfirmDontSave);
+                    return;
+                }
+                if mx >= cancel_start && mx < cancel_end {
+                    state.handle_action(crate::actions::Action::ConfirmCancel);
+                    return;
+                }
+            }
+            //Click outside dialog cancels
+            if mx < popup.x || mx >= popup.x + popup.width || my < popup.y || my >= popup.y + popup.height {
+                state.handle_action(crate::actions::Action::ConfirmCancel);
+            }
+        }
+        return;
+    }
+
+    let tab_height = TAB_BAR_HEIGHT.min(area.height);
+    if my < area.y + tab_height {
+        state.ensure_active_tab_visible(area.width);
+        let layout = state.tab_layout(area.width);
+        let left_btn_range = if layout.buttons_width > 0 {
+            Some((area.x, area.x + 2))
+        } else {
+            None
+        };
+        let right_btn_range = if layout.buttons_width > 0 {
+            let start = area.x + 2 + layout.scrollable_width;
+            Some((start, start + 2))
+        } else { None };
+
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                state.adjust_tab_scroll(area.width, -4);
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                state.adjust_tab_scroll(area.width, 4);
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                state.tab_close_armed = None;
+                state.tab_press_armed = None;
+                if let Some((l0, l1)) = left_btn_range {
+                    if mx >= l0 && mx < l1 {
+                        state.adjust_tab_scroll(area.width, -10);
+                        return;
+                    }
+                }
+                if let Some((r0, r1)) = right_btn_range {
+                    if mx >= r0 && mx < r1 {
+                        state.adjust_tab_scroll(area.width, 10);
+                        return;
+                    }
+                }
+                for tab in layout.tabs.iter() {
+                    let start_x = area.x.saturating_add(tab.start_x);
+                    let end_x = area.x.saturating_add(tab.end_x);
+                    let close_start = tab.close_start.map(|c| area.x.saturating_add(c));
+                    if mx >= start_x && mx < end_x {
+                        if let Some(close_start) = close_start {
+                            if mx >= close_start && mx < end_x {
+                                state.tab_close_armed = Some(tab.index);
+                                return;
+                            }
+                        }
+                        state.tab_press_armed = Some(tab.index);
+                        return;
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                //Close only if release is on same close target that was armed
+                if let Some(armed) = state.tab_close_armed.take() {
+                    for tab in layout.tabs.iter() {
+                        let start_x = area.x.saturating_add(tab.start_x);
+                        let end_x = area.x.saturating_add(tab.end_x);
+                        let close_start = tab.close_start.map(|c| area.x.saturating_add(c));
+                        if tab.index == armed {
+                            if let Some(close_start) = close_start {
+                                if mx >= close_start && mx < end_x && my >= area.y && my < area.y + tab_height {
+                                    state.request_close_tab(tab.index);
+                                }
+                            }
+                            break;
+                        } else if mx >= start_x && mx < end_x {
+                            //release on different tab cancels close
+                            break;
+                        }
+                    }
+                    //do not fall through to switch after a close attempt
+                    state.tab_press_armed = None;
+                    return;
+                }
+
+                //Switch only if the press started on this tab and release ended on it
+                if let Some(armed_tab) = state.tab_press_armed.take() {
+                    for tab in layout.tabs.iter() {
+                        if tab.index != armed_tab { continue; }
+                        let start_x = area.x.saturating_add(tab.start_x);
+                        let end_x = area.x.saturating_add(tab.end_x);
+                        if mx >= start_x && mx < end_x && my >= area.y && my < area.y + tab_height {
+                            state.switch_to_tab(armed_tab);
+                        }
+                        break;
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    let area = Rect {
+        x: area.x,
+        y: area.y + tab_height,
+        width: area.width,
+        height: area.height.saturating_sub(tab_height),
+    };
     
     //Handle context menu clicks first
     if let Some((menu_x, menu_y)) = state.context_menu_pos {
@@ -688,7 +852,23 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                                 };
                                 state.set_context_menu((mx, my), selection);
                             }
+                        } else {
+                            //Empty space: show limited menu targeting the root
+                            let selection = crate::state::ContextSelection {
+                                path: state.explorer_root.clone(),
+                                is_dir: true,
+                                location: crate::state::ContextLocation::ExplorerEmpty,
+                            };
+                            state.set_context_menu((mx, my), selection);
                         }
+                    } else {
+                        //Header area counts as empty-space menu
+                        let selection = crate::state::ContextSelection {
+                            path: state.explorer_root.clone(),
+                            is_dir: true,
+                            location: crate::state::ContextLocation::ExplorerEmpty,
+                        };
+                        state.set_context_menu((mx, my), selection);
                     }
                 }
                 MouseEventKind::ScrollDown => {
@@ -772,8 +952,14 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
             let text_col = rel_col.saturating_sub(gutter) as usize;
             let byte_idx = state.byte_for_visual_col(line_idx, wrap_idx, text_col, content_width);
 
-            state.cursors = vec![crate::state::Cursor::new(byte_idx)];
-            state.main_cursor_idx = 0;
+            if mouse.modifiers.contains(KeyModifiers::ALT) {
+                // Add cursor at clicked position (M-click)
+                state.cursors.push(crate::state::Cursor::new(byte_idx));
+                state.main_cursor_idx = state.cursors.len().saturating_sub(1);
+            } else {
+                state.cursors = vec![crate::state::Cursor::new(byte_idx)];
+                state.main_cursor_idx = 0;
+            }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             let (line_idx, wrap_idx) = state.advance_visual_position(

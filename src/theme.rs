@@ -17,7 +17,7 @@ pub struct Theme {
 }
 
 pub const DARK_THEME: Theme = Theme {
-    bg: Color::Rgb(46, 52, 64), //Dark slight bluey grey rgba(46, 52, 64,1)
+    bg: Color::Rgb(31,31,31), //Dark slight bluey grey rgba(46, 52, 64,1)
     fg: Color::White,
     selection_bg: Color::Blue,
     selection_fg: Color::White,

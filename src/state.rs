@@ -11,8 +11,102 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtyPair};
 use ratatui::style::Color;
 use vte::Parser as VteParser;
 use std::fs;
+use unicode_width::UnicodeWidthStr;
+
+pub struct DocumentState {
+    pub buffer: Rope,
+    pub cursors: Vec<Cursor>,
+    pub main_cursor_idx: usize,
+    pub scroll_line: usize,
+    pub scroll_wrap: usize,
+    pub file_path: Option<std::path::PathBuf>,
+    pub modified: bool,
+    pub undo_stack: Vec<(Rope, Vec<Cursor>)>,
+    pub redo_stack: Vec<(Rope, Vec<Cursor>)>,
+    pub parser: Parser,
+    pub parser_ready: bool,
+    pub highlight: HighlightManager,
+    pub tree: Option<Tree>,
+    pub tree_dirty: bool,
+    pub last_tree_update: Instant,
+    pub find_query: String,
+    pub replace_query: String,
+    pub find_start_cursor: Option<Cursor>,
+    pub find_regex: bool,
+    pub find_case_sensitive: bool,
+    pub find_matches: Vec<(usize, usize)>,
+    pub find_matches_dirty: bool,
+    pub current_match_index: Option<usize>,
+    pub visible_ranges: Vec<std::ops::Range<usize>>, //last rendered visible ranges for overlays
+    pub leap_pattern: String,
+    pub leap_targets: Vec<usize>,
+    pub leap_select: bool,
+    pub leap_active: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TabLayout {
+    pub index: usize,
+    pub start_x: u16,
+    pub end_x: u16,
+    pub close_start: Option<u16>,
+    pub hidden_left: u16,
+    pub visible_width: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct TabLayoutResult {
+    pub tabs: Vec<TabLayout>,
+    pub left_overflow: bool,
+    pub right_overflow: bool,
+    pub buttons_width: u16,
+    pub scrollable_width: u16,
+    pub total_width: u16,
+}
+
+impl Default for DocumentState {
+    fn default() -> Self {
+        Self {
+            buffer: Rope::from_str(""),
+            cursors: vec![Cursor::new(0)],
+            main_cursor_idx: 0,
+            scroll_line: 0,
+            scroll_wrap: 0,
+            file_path: None,
+            modified: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            parser: Parser::new(),
+            parser_ready: false,
+            highlight: HighlightManager::new(),
+            tree: None,
+            tree_dirty: false,
+            last_tree_update: Instant::now(),
+            find_query: String::new(),
+            replace_query: String::new(),
+            find_start_cursor: None,
+            find_regex: false,
+            find_case_sensitive: false,
+            find_matches: Vec::new(),
+            find_matches_dirty: true,
+            current_match_index: None,
+            visible_ranges: Vec::new(),
+            leap_pattern: String::new(),
+            leap_targets: Vec::new(),
+            leap_select: false,
+            leap_active: false,
+        }
+    }
+}
 
 pub(crate) const TAB_WIDTH: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanguageKind {
+    Python,
+    CLike,
+    Other,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -45,14 +139,17 @@ pub enum InputContext {
     FindChar(Direction),
     SelectToChar(Direction),
     Surround,
+    SurroundSelect { include_bounds: bool },
     LeapFirst,
     LeapSecond(char),
     SurroundTag,
+    LeapIncremental { select: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextLocation {
     Explorer,
+    ExplorerEmpty,
     OpenDialog,
 }
 
@@ -121,6 +218,9 @@ pub enum EditorMode {
         cursor_idx: usize,
         base_path: std::path::PathBuf,
     },
+    ConfirmUnsaved {
+        tab_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +258,13 @@ pub struct EditorState {
     pub find_start_cursor: Option<Cursor>,
     pub last_action: Option<Action>,
     pub surround_tag_buffer: String,
+    pub visible_ranges: Vec<std::ops::Range<usize>>, //last rendered visible ranges for overlays
+    pub leap_pattern: String,
+    pub leap_targets: Vec<usize>,
+    pub leap_select: bool,
+    pub leap_active: bool,
+    pub pending_shift_latch: bool,
+    pub pending_meta_latch: bool,
     pub status_timer: usize,
     pub find_regex: bool,
     pub find_case_sensitive: bool,
@@ -188,6 +295,12 @@ pub struct EditorState {
     pub terminal_tabs: Vec<TerminalTab>,
     pub terminal_ptys: Vec<Option<TerminalPty>>,
     pub terminal_active_tab: usize,
+    //Editor tabs
+    pub tabs: Vec<DocumentState>,
+    pub active_tab_index: usize,
+    pub tab_scroll_offset: u16,
+    pub tab_close_armed: Option<usize>,
+    pub tab_press_armed: Option<usize>,
 }
 
 pub struct TerminalTab {
@@ -616,6 +729,397 @@ fn parse_rope(parser: &mut Parser, rope: &Rope, old_tree: Option<&Tree>) -> Opti
     clippy::if_same_then_else
 )]
 impl EditorState {
+    fn capture_document(&mut self) -> DocumentState {
+        DocumentState {
+            buffer: std::mem::take(&mut self.buffer),
+            cursors: std::mem::take(&mut self.cursors),
+            main_cursor_idx: std::mem::take(&mut self.main_cursor_idx),
+            scroll_line: std::mem::take(&mut self.scroll_line),
+            scroll_wrap: std::mem::take(&mut self.scroll_wrap),
+            file_path: std::mem::take(&mut self.file_path),
+            modified: std::mem::take(&mut self.modified),
+            undo_stack: std::mem::take(&mut self.undo_stack),
+            redo_stack: std::mem::take(&mut self.redo_stack),
+            parser: std::mem::replace(&mut self.parser, Parser::new()),
+            parser_ready: std::mem::take(&mut self.parser_ready),
+            highlight: std::mem::replace(&mut self.highlight, HighlightManager::new()),
+            tree: std::mem::take(&mut self.tree),
+            tree_dirty: std::mem::take(&mut self.tree_dirty),
+            last_tree_update: std::mem::replace(&mut self.last_tree_update, Instant::now()),
+            find_query: std::mem::take(&mut self.find_query),
+            replace_query: std::mem::take(&mut self.replace_query),
+            find_start_cursor: std::mem::take(&mut self.find_start_cursor),
+            find_regex: std::mem::take(&mut self.find_regex),
+            find_case_sensitive: std::mem::take(&mut self.find_case_sensitive),
+            find_matches: std::mem::take(&mut self.find_matches),
+            find_matches_dirty: std::mem::take(&mut self.find_matches_dirty),
+            current_match_index: std::mem::take(&mut self.current_match_index),
+            visible_ranges: std::mem::take(&mut self.visible_ranges),
+            leap_pattern: std::mem::take(&mut self.leap_pattern),
+            leap_targets: std::mem::take(&mut self.leap_targets),
+            leap_select: std::mem::take(&mut self.leap_select),
+            leap_active: std::mem::take(&mut self.leap_active),
+        }
+    }
+
+    fn restore_document(&mut self, doc: DocumentState) {
+        let DocumentState {
+            buffer,
+            cursors,
+            main_cursor_idx,
+            scroll_line,
+            scroll_wrap,
+            file_path,
+            modified,
+            undo_stack,
+            redo_stack,
+            parser,
+            parser_ready,
+            highlight,
+            tree,
+            tree_dirty,
+            last_tree_update,
+            find_query,
+            replace_query,
+            find_start_cursor,
+            find_regex,
+            find_case_sensitive,
+            find_matches,
+            find_matches_dirty,
+            current_match_index,
+            visible_ranges,
+            leap_pattern,
+            leap_targets,
+            leap_select,
+            leap_active,
+        } = doc;
+
+        self.buffer = buffer;
+        self.cursors = cursors;
+        self.main_cursor_idx = main_cursor_idx;
+        self.scroll_line = scroll_line;
+        self.scroll_wrap = scroll_wrap;
+        self.file_path = file_path;
+        self.modified = modified;
+        self.undo_stack = undo_stack;
+        self.redo_stack = redo_stack;
+        self.parser = parser;
+        self.parser_ready = parser_ready;
+        self.highlight = highlight;
+        self.tree = tree;
+        self.tree_dirty = tree_dirty;
+        self.last_tree_update = last_tree_update;
+        self.find_query = find_query;
+        self.replace_query = replace_query;
+        self.find_start_cursor = find_start_cursor;
+        self.find_regex = find_regex;
+        self.find_case_sensitive = find_case_sensitive;
+        self.find_matches = find_matches;
+        self.find_matches_dirty = find_matches_dirty;
+        self.current_match_index = current_match_index;
+        self.visible_ranges = visible_ranges;
+        self.leap_pattern = leap_pattern;
+        self.leap_targets = leap_targets;
+        self.leap_select = leap_select;
+        self.leap_active = leap_active;
+    }
+
+    fn total_tabs(&self) -> usize {
+        self.tabs.len() + 1
+    }
+
+    fn tab_title_for(doc: &DocumentState) -> String {
+        let name = doc
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        if doc.modified {
+            format!("{} •", name)
+        } else {
+            name
+        }
+    }
+
+    pub fn tab_titles(&self) -> Vec<String> {
+        let total = self.total_tabs();
+        if total == 0 {
+            return Vec::new();
+        }
+        let active = self.active_tab_index.min(total - 1);
+        let mut titles = Vec::with_capacity(total);
+        for idx in 0..total {
+            if idx == active {
+                titles.push(Self::tab_title_from_active(self));
+            } else {
+                let stored_idx = if idx < active { idx } else { idx - 1 };
+                if let Some(doc) = self.tabs.get(stored_idx) {
+                    titles.push(Self::tab_title_for(doc));
+                }
+            }
+        }
+        titles
+    }
+
+    pub fn tab_layout(&self, max_width: u16) -> TabLayoutResult {
+        let titles = self.tab_titles();
+        let mut entries = Vec::with_capacity(titles.len());
+        let mut total_width: u16 = 0;
+        for (i, title) in titles.iter().enumerate() {
+            let label = format!(" {} × ", title);
+            let width = label.width() as u16;
+            entries.push((i, width));
+            total_width = total_width.saturating_add(width);
+        }
+
+        let buttons_width: u16 = 4; //"< " + " >"
+        let mut scrollable_width = max_width;
+        let mut show_buttons = false;
+        if total_width > max_width && max_width > buttons_width {
+            scrollable_width = max_width - buttons_width;
+            show_buttons = true;
+        }
+
+        let max_offset = total_width.saturating_sub(scrollable_width);
+        let offset = self.tab_scroll_offset.min(max_offset);
+
+        let mut layouts = Vec::new();
+        let mut pos: u16 = 0;
+        let window_start = offset;
+        let window_end = offset.saturating_add(scrollable_width);
+        let pad: u16 = if show_buttons { 2 } else { 0 };
+        for (idx, width) in entries {
+            let start = pos;
+            let end = pos.saturating_add(width);
+            pos = end;
+            if end <= window_start || start >= window_end {
+                continue;
+            }
+            let hidden_left = window_start.saturating_sub(start).min(width);
+            let visible_start = start.saturating_sub(window_start);
+            let visible_end = end.min(window_end).saturating_sub(window_start);
+            let start_x = pad.saturating_add(visible_start);
+            let end_x = pad.saturating_add(visible_end);
+            let close_width = " × ".width() as u16;
+            let close_start = end_x.saturating_sub(close_width).min(end_x);
+            let visible_width = end_x.saturating_sub(start_x);
+            layouts.push(TabLayout { index: idx, start_x, end_x, close_start: Some(close_start), hidden_left, visible_width });
+        }
+
+        TabLayoutResult {
+            tabs: layouts,
+            left_overflow: show_buttons && offset > 0,
+            right_overflow: show_buttons && window_end < total_width,
+            buttons_width: if show_buttons { buttons_width } else { 0 },
+            scrollable_width,
+            total_width,
+        }
+    }
+
+    pub fn adjust_tab_scroll(&mut self, max_width: u16, delta: i16) {
+        let layout = self.tab_layout(max_width);
+        let max_offset = layout.total_width.saturating_sub(layout.scrollable_width);
+        let current = self.tab_scroll_offset.min(max_offset);
+        let new_offset = if delta.is_negative() {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current as u32 + delta as u32).min(max_offset as u32) as u16
+        };
+        self.tab_scroll_offset = new_offset;
+    }
+
+    pub fn ensure_active_tab_visible(&mut self, max_width: u16) {
+        let titles = self.tab_titles();
+        if titles.is_empty() { return; }
+        let mut positions = Vec::new();
+        let mut pos: u16 = 0;
+        for (i, title) in titles.iter().enumerate() {
+            let width = format!(" {} × ", title).width() as u16;
+            positions.push((i, pos, pos.saturating_add(width)));
+            pos = pos.saturating_add(width);
+        }
+        let total_width = pos;
+        let buttons_width: u16 = 4;
+        let mut scrollable_width = max_width;
+        if total_width > max_width && max_width > buttons_width {
+            scrollable_width = max_width - buttons_width;
+        }
+        let max_offset = total_width.saturating_sub(scrollable_width);
+        if self.tab_scroll_offset > max_offset { self.tab_scroll_offset = max_offset; }
+
+        let active = self.active_tab_index.min(titles.len().saturating_sub(1));
+        if let Some((_, start, end)) = positions.into_iter().find(|(i, _, _)| *i == active) {
+            let offset = self.tab_scroll_offset;
+            let window_start = offset;
+            let window_end = offset.saturating_add(scrollable_width);
+            if start < window_start {
+                self.tab_scroll_offset = start;
+            } else if end > window_end {
+                let needed = end.saturating_sub(scrollable_width);
+                self.tab_scroll_offset = needed.min(max_offset);
+            }
+        }
+    }
+
+    fn tab_index_for_stored(&self, stored_idx: usize) -> usize {
+        if stored_idx < self.active_tab_index { stored_idx } else { stored_idx + 1 }
+    }
+
+    fn find_tab_by_path(&self, path: &std::path::Path) -> Option<usize> {
+        if let Some(p) = &self.file_path {
+            if p == path {
+                return Some(self.active_tab_index);
+            }
+        }
+        for (i, doc) in self.tabs.iter().enumerate() {
+            if let Some(p) = &doc.file_path {
+                if p == path {
+                    return Some(self.tab_index_for_stored(i));
+                }
+            }
+        }
+        None
+    }
+
+    fn tab_title_from_active(state: &EditorState) -> String {
+        let name = state
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        if state.modified {
+            format!("{} •", name)
+        } else {
+            name
+        }
+    }
+
+    pub fn tab_display_name(&self, idx: usize) -> String {
+        if idx == self.active_tab_index {
+            return self
+                .file_path
+                .as_ref()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Untitled".to_string());
+        }
+        let active = self.active_tab_index.min(self.total_tabs().saturating_sub(1));
+        let stored_idx = if idx < active { idx } else { idx.saturating_sub(1) };
+        if let Some(doc) = self.tabs.get(stored_idx) {
+            return doc
+                .file_path
+                .as_ref()
+                .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Untitled".to_string());
+        }
+        "Untitled".to_string()
+    }
+
+    pub fn switch_to_tab(&mut self, target_idx: usize) {
+        let total = self.total_tabs();
+        if total == 0 {
+            return;
+        }
+        let target_idx = target_idx.min(total - 1);
+        if self.active_tab_index >= total {
+            self.active_tab_index = 0;
+        }
+        if target_idx == self.active_tab_index {
+            return;
+        }
+        let active_doc = self.capture_document();
+        // Determine removal index in tabs vector (tabs lack active doc)
+        let removed = if target_idx < self.active_tab_index {
+            self.tabs.remove(target_idx)
+        } else {
+            self.tabs.remove(target_idx - 1)
+        };
+        // Insert active doc back where it was
+        let insert_pos = self.active_tab_index.min(self.tabs.len());
+        self.tabs.insert(insert_pos, active_doc);
+        self.active_tab_index = target_idx;
+        self.restore_document(removed);
+        self.find_matches_dirty = true;
+        self.leap_targets.clear();
+    }
+
+    fn add_new_tab_from_doc(&mut self, doc: DocumentState) {
+        let active_doc = self.capture_document();
+        if self.active_tab_index > self.tabs.len() { self.active_tab_index = self.tabs.len(); }
+        let insert_pos = self.active_tab_index.min(self.tabs.len());
+        self.tabs.insert(insert_pos, active_doc);
+        self.active_tab_index = insert_pos + 1;
+        self.restore_document(doc);
+        self.find_matches_dirty = true;
+        self.leap_targets.clear();
+    }
+
+    pub fn request_close_tab(&mut self, idx: usize) {
+        let total = self.total_tabs();
+        if total == 0 {
+            return;
+        }
+        let active = self.active_tab_index.min(total - 1);
+
+        //If target is not active and unsaved, switch to it for prompting
+        if idx != active {
+            let stored_idx = if idx < active { idx } else { idx - 1 };
+            if let Some(doc) = self.tabs.get(stored_idx) {
+                if doc.modified {
+                    self.switch_to_tab(idx);
+                    self.mode = EditorMode::ConfirmUnsaved { tab_index: idx.min(self.total_tabs().saturating_sub(1)) };
+                    return;
+                }
+            }
+        }
+
+        //Target is active (or clean non-active)
+        let target_is_modified = if idx == self.active_tab_index {
+            self.modified
+        } else {
+            false
+        };
+
+        if target_is_modified {
+            self.mode = EditorMode::ConfirmUnsaved { tab_index: idx };
+            return;
+        }
+
+        self.close_tab_immediate(idx);
+    }
+
+    fn close_tab_immediate(&mut self, idx: usize) {
+        let total = self.total_tabs();
+        if total == 0 {
+            return;
+        }
+        let active = self.active_tab_index.min(total - 1);
+        if idx == active {
+            // Closing the active document
+            if !self.tabs.is_empty() {
+                let take_idx = if active < self.tabs.len() { active } else { self.tabs.len() - 1 };
+                let doc = self.tabs.remove(take_idx);
+                self.restore_document(doc);
+                self.active_tab_index = take_idx.min(self.total_tabs().saturating_sub(1));
+            } else {
+                self.restore_document(DocumentState::default());
+                self.active_tab_index = 0;
+            }
+        } else {
+            let stored_idx = if idx < active { idx } else { idx - 1 };
+            if stored_idx < self.tabs.len() {
+                self.tabs.remove(stored_idx);
+                if idx < active {
+                    self.active_tab_index = self.active_tab_index.saturating_sub(1);
+                }
+            }
+        }
+        self.find_matches_dirty = true;
+        self.leap_targets.clear();
+    }
     pub fn new(file_path: Option<std::path::PathBuf>) -> anyhow::Result<Self> {
         let (buffer, actual_path) = if let Some(ref path) = file_path {
             if path.exists() {
@@ -688,6 +1192,13 @@ impl EditorState {
             find_start_cursor: None,
             last_action: None,
             surround_tag_buffer: String::new(),
+            visible_ranges: Vec::new(),
+            leap_pattern: String::new(),
+            leap_targets: Vec::new(),
+            leap_select: false,
+            leap_active: false,
+            pending_shift_latch: false,
+            pending_meta_latch: false,
             status_timer: 0,
             find_regex: false,
             find_case_sensitive: false,
@@ -724,6 +1235,11 @@ impl EditorState {
             }],
             terminal_ptys: vec![None],
             terminal_active_tab: 0,
+            tabs: Vec::new(),
+            active_tab_index: 0,
+            tab_scroll_offset: 0,
+            tab_close_armed: None,
+            tab_press_armed: None,
         })
     }
 
@@ -928,8 +1444,13 @@ impl EditorState {
                         } else {
                             self.mode = EditorMode::Normal;
                             self.input_status_message.clear();
-                            self.surround_tag(&c.to_string());
+                            self.perform_surround_command(&c.to_string(), false);
                         }
+                    },
+                    InputContext::SurroundSelect { include_bounds } => {
+                        self.mode = EditorMode::Normal;
+                        self.input_status_message.clear();
+                        self.select_surrounding(&c.to_string(), include_bounds);
                     },
                     InputContext::LeapFirst => {
                         self.mode = EditorMode::WaitingForInput { context: InputContext::LeapSecond(c) };
@@ -940,11 +1461,19 @@ impl EditorState {
                         self.input_status_message.clear();
                         self.leap(first, c);
                     },
+                    InputContext::LeapIncremental { select } => {
+                        self.leap_pattern.push(c);
+                        self.update_leap_targets();
+                        self.update_leap_status(select);
+                        if self.leap_targets.len() == 1 {
+                            self.jump_to_leap_target(0, select);
+                        }
+                    },
                     InputContext::SurroundTag => {
                         if c == '>' {
                             self.mode = EditorMode::Normal;
                             self.input_status_message.clear();
-                            self.surround_tag(&self.surround_tag_buffer.clone());
+                            self.perform_surround_command(&self.surround_tag_buffer.clone(), false);
                         } else {
                             self.surround_tag_buffer.push(c);
                             self.input_status_message = format!("Surround Tag: <{}", self.surround_tag_buffer);
@@ -952,17 +1481,40 @@ impl EditorState {
                     }
                 }
                 return;
+            } else if let Action::Delete(Motion::Char, Direction::Backward) = action {
+                if let InputContext::LeapIncremental { select } = context.clone() {
+                    if !self.leap_pattern.is_empty() {
+                        self.leap_pattern.pop();
+                        self.update_leap_targets();
+                        self.update_leap_status(select);
+                    }
+                    return;
+                }
             } else if let Action::ClearSelection | Action::Quit = action {
                 self.mode = EditorMode::Normal;
                 self.status_message = "Cancelled".to_string();
                 self.input_status_message.clear();
+                self.leap_active = false;
                 return;
             } else if let Action::InsertNewline = action {
-                 if let EditorMode::WaitingForInput { context: InputContext::SurroundTag } = &self.mode {
-                     self.mode = EditorMode::Normal;
-                     self.input_status_message.clear();
-                     self.surround_tag(&self.surround_tag_buffer.clone());
-                     return;
+                 match context.clone() {
+                     InputContext::SurroundTag => {
+                         self.mode = EditorMode::Normal;
+                         self.input_status_message.clear();
+                         self.perform_surround_command(&self.surround_tag_buffer.clone(), false);
+                         return;
+                     }
+                     InputContext::LeapIncremental { select } => {
+                         if !self.leap_targets.is_empty() {
+                             self.jump_to_leap_target(0, select);
+                         } else {
+                             self.leap_active = false;
+                             self.mode = EditorMode::Normal;
+                             self.input_status_message.clear();
+                         }
+                         return;
+                     }
+                     _ => {}
                  }
             }
             //Ignore other actions while waiting
@@ -1218,6 +1770,29 @@ impl EditorState {
         self.is_find_prompt_active() && !self.find_query.is_empty() && !self.find_matches.is_empty()
     }
 
+    pub fn apply_modifier_latch(&mut self, mut key: crossterm::event::KeyEvent) -> Option<crossterm::event::KeyEvent> {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // Capture latches
+        if key.code == KeyCode::Char(' ') && key.modifiers == KeyModifiers::CONTROL {
+            self.pending_shift_latch = true;
+            return None;
+        }
+        if key.code == KeyCode::Char('[') && key.modifiers == KeyModifiers::CONTROL {
+            self.pending_meta_latch = true;
+            return None;
+        }
+
+        if self.pending_shift_latch {
+            key.modifiers |= KeyModifiers::SHIFT;
+            self.pending_shift_latch = false;
+        }
+        if self.pending_meta_latch {
+            key.modifiers |= KeyModifiers::ALT;
+            self.pending_meta_latch = false;
+        }
+        Some(key)
+    }
+
     fn is_find_prompt_active(&self) -> bool {
         matches!(
             self.mode,
@@ -1341,7 +1916,7 @@ impl EditorState {
                         let result = if path.is_dir() {
                             self.open_directory(path.clone())
                         } else {
-                            self.open_with_root(path, true)
+                            self.open_with_root(path, true, true)
                         };
                         if let Err(e) = result {
                             self.set_status_message(format!("Error opening: {}", e));
@@ -1420,6 +1995,11 @@ impl EditorState {
             Action::BlockSelect(motion, direction) => self.block_select(motion, direction),
             Action::AddCursor(motion, direction) => self.add_cursor(motion, direction),
             Action::SelectNextOccurrence => self.select_next_occurrence(),
+            Action::SkipNextOccurrence => self.skip_next_occurrence(),
+            Action::ExpandSelection => self.expand_selection(),
+            Action::ShrinkSelection => self.shrink_selection(),
+            Action::MoveLineUp => self.move_line_up(),
+            Action::MoveLineDown => self.move_line_down(),
             Action::UndoLastCursor => {
                 if self.cursors.len() > 1 {
                     self.cursors.pop();
@@ -1447,6 +2027,7 @@ impl EditorState {
             Action::FindChar(dir) => self.mode = EditorMode::WaitingForInput { context: InputContext::FindChar(dir) },
             Action::SelectToChar(dir) => self.mode = EditorMode::WaitingForInput { context: InputContext::SelectToChar(dir) },
             Action::Surround => self.mode = EditorMode::WaitingForInput { context: InputContext::Surround },
+            Action::SurroundSelectOuter => self.mode = EditorMode::WaitingForInput { context: InputContext::SurroundSelect { include_bounds: true } },
             
             Action::ForceIndent => self.indent(true),
             Action::ForceDedent | Action::Dedent => self.indent(false),
@@ -1456,8 +2037,60 @@ impl EditorState {
                     self.perform_action(last);
                 }
             }
-            Action::Leap => self.mode = EditorMode::WaitingForInput { context: InputContext::LeapFirst },
-            Action::LeapSelect => self.status_message = "Leap Select (Not Implemented)".to_string(),
+            Action::NextTab => {
+                let total = self.total_tabs();
+                if total > 1 {
+                    if self.active_tab_index >= total { self.active_tab_index = 0; }
+                    let next = (self.active_tab_index + 1) % total;
+                    self.switch_to_tab(next);
+                }
+            }
+            Action::PrevTab => {
+                let total = self.total_tabs();
+                if total > 1 {
+                    if self.active_tab_index >= total { self.active_tab_index = 0; }
+                    let prev = if self.active_tab_index == 0 { total - 1 } else { self.active_tab_index - 1 };
+                    self.switch_to_tab(prev);
+                }
+            }
+            Action::ConfirmSave => {
+                if let EditorMode::ConfirmUnsaved { tab_index } = self.mode {
+                    let target = tab_index.min(self.total_tabs().saturating_sub(1));
+                    if target != self.active_tab_index {
+                        self.switch_to_tab(target);
+                    }
+                    if self.file_path.is_none() {
+                        self.mode = EditorMode::Normal;
+                        self.handle_action(Action::SaveAs);
+                        return;
+                    }
+                    match self.save() {
+                        Ok(_) => {
+                            self.modified = false;
+                            self.mode = EditorMode::Normal;
+                            self.close_tab_immediate(target);
+                        }
+                        Err(e) => {
+                            self.mode = EditorMode::Normal;
+                            self.set_status_message(format!("Error saving: {}", e));
+                        }
+                    }
+                }
+            }
+            Action::ConfirmDontSave => {
+                if let EditorMode::ConfirmUnsaved { tab_index } = self.mode {
+                    let target = tab_index.min(self.total_tabs().saturating_sub(1));
+                    self.mode = EditorMode::Normal;
+                    self.close_tab_immediate(target);
+                }
+            }
+            Action::ConfirmCancel => {
+                if matches!(self.mode, EditorMode::ConfirmUnsaved { .. }) {
+                    self.mode = EditorMode::Normal;
+                }
+            }
+            Action::Leap => self.start_leap(false),
+            Action::LeapSelect => self.start_leap(true),
             
             Action::OpenFind => {
                 //Populate find_query from selection
@@ -1942,7 +2575,6 @@ impl EditorState {
                             InlineInputType::NewFolder => self.create_folder_at(full_path.clone()),
                         };
                         
-                        finished = true;
                         //Exit mode before doing other operations
                         self.mode = EditorMode::Normal;
                         self.inline_input_at_index = None;
@@ -1953,7 +2585,7 @@ impl EditorState {
                                 self.refresh_explorer();
                                 //Open the file if it was a file
                                 if is_file {
-                                    let _ = self.open_with_root(full_path, false);
+                                    let _ = self.open_with_root(full_path, false, true);
                                 }
                             }
                             Err(e) => {
@@ -2001,7 +2633,7 @@ impl EditorState {
                          } else {
                              self.set_status_message("Opened folder".to_string());
                          }
-                     } else if let Err(e) = self.open_with_root(path, true) {
+                     } else if let Err(e) = self.open_with_root(path, true, true) {
                          self.set_status_message(format!("Error opening: {}", e));
                      } else {
                          self.set_status_message("Opened!".to_string());
@@ -2116,18 +2748,27 @@ impl EditorState {
     }
 
     pub fn context_menu_items(&self) -> Vec<ContextMenuItem> {
-        vec![
-            ContextMenuItem { label: "New File", icon: "\u{ea7f}", action: Action::NewFile },
-            ContextMenuItem { label: "New Folder", icon: "\u{ea80}", action: Action::NewFolder },
-            ContextMenuItem { label: "Reload", icon: "\u{f0453}", action: Action::ExplorerReload },
-            ContextMenuItem { label: "Collapse All", icon: "\u{f0aa7}", action: Action::ExplorerCollapse },
-            ContextMenuItem { label: "Delete", icon: "", action: Action::DeleteSelection },
-            ContextMenuItem { label: "Copy", icon: "", action: Action::CopySelection },
-            ContextMenuItem { label: "Cut", icon: "", action: Action::CutSelection },
-            ContextMenuItem { label: "Paste", icon: "", action: Action::PasteSelection },
-            ContextMenuItem { label: "Copy Path", icon: "", action: Action::CopyPath },
-            ContextMenuItem { label: "Open Externally", icon: "", action: Action::OpenInExternal },
-        ]
+        match &self.context_selection {
+            Some(sel) if sel.location == ContextLocation::ExplorerEmpty => vec![
+                ContextMenuItem { label: "New File", icon: "\u{ea7f}", action: Action::NewFile },
+                ContextMenuItem { label: "New Folder", icon: "\u{ea80}", action: Action::NewFolder },
+                ContextMenuItem { label: "Reload", icon: "\u{f0453}", action: Action::ExplorerReload },
+                ContextMenuItem { label: "Collapse All", icon: "\u{f0aa7}", action: Action::ExplorerCollapse },
+                ContextMenuItem { label: "Paste", icon: "", action: Action::PasteSelection },
+            ],
+            _ => vec![
+                ContextMenuItem { label: "New File", icon: "\u{ea7f}", action: Action::NewFile },
+                ContextMenuItem { label: "New Folder", icon: "\u{ea80}", action: Action::NewFolder },
+                ContextMenuItem { label: "Reload", icon: "\u{f0453}", action: Action::ExplorerReload },
+                ContextMenuItem { label: "Collapse All", icon: "\u{f0aa7}", action: Action::ExplorerCollapse },
+                ContextMenuItem { label: "Delete", icon: "", action: Action::DeleteSelection },
+                ContextMenuItem { label: "Copy", icon: "", action: Action::CopySelection },
+                ContextMenuItem { label: "Cut", icon: "", action: Action::CutSelection },
+                ContextMenuItem { label: "Paste", icon: "", action: Action::PasteSelection },
+                ContextMenuItem { label: "Copy Path", icon: "", action: Action::CopyPath },
+                ContextMenuItem { label: "Open Externally", icon: "", action: Action::OpenInExternal },
+            ],
+        }
     }
 
     pub fn set_context_menu(&mut self, pos: (u16, u16), selection: ContextSelection) {
@@ -2312,11 +2953,7 @@ impl EditorState {
         })
     }
 
-    fn open_with_root(&mut self, path: std::path::PathBuf, change_root: bool) -> anyhow::Result<()> {
-        let content = std::fs::read_to_string(&path)?;
-        self.buffer = Rope::from_str(&content);
-        
-        //Update explorer root only when requested (C-o or CLI open)
+    fn open_with_root(&mut self, path: std::path::PathBuf, change_root: bool, new_tab: bool) -> anyhow::Result<()> {
         if change_root {
             if let Some(parent) = path.parent() {
                 self.explorer_root = parent.to_path_buf();
@@ -2324,15 +2961,37 @@ impl EditorState {
                     self.refresh_explorer();
                 }
             }
+            self.reset_terminals();
         }
-        
-        self.file_path = Some(path);
+
+        if let Some(tab_idx) = self.find_tab_by_path(&path) {
+            self.switch_to_tab(tab_idx);
+            return Ok(());
+        }
+
+        let content = std::fs::read_to_string(&path)?;
+        let mut doc = DocumentState::default();
+        doc.buffer = Rope::from_str(&content);
+        doc.file_path = Some(path.clone());
+        doc.modified = false;
+        doc.cursors = vec![Cursor::new(0)];
+        doc.main_cursor_idx = 0;
+        doc.undo_stack.clear();
+        doc.redo_stack.clear();
+        doc.find_matches_dirty = true;
+        doc.tree_dirty = true;
+        doc.last_tree_update = Instant::now();
+
+        if new_tab {
+            self.add_new_tab_from_doc(doc);
+        } else {
+            self.restore_document(doc);
+        }
         self.configure_language_from_path();
-        self.cursors = vec![Cursor::new(0)];
-        self.main_cursor_idx = 0;
         self.modified = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.find_matches_dirty = true;
         self.update_tree();
         Ok(())
     }
@@ -2352,6 +3011,13 @@ impl EditorState {
         self.modified = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.tabs.clear();
+        self.active_tab_index = 0;
+        self.reset_terminals();
+        self.highlight.clear_language();
+        self.parser_ready = false;
+        self.tree = None;
+        self.find_matches_dirty = true;
         self.update_tree();
         Ok(())
     }
@@ -2363,7 +3029,7 @@ impl EditorState {
                 self.open_directory(path.clone())?;
                 self.set_status_message("Opened folder".to_string());
             } else {
-                self.open_with_root(path, true)?;
+                self.open_with_root(path, true, true)?;
                 self.set_status_message("Opened!".to_string());
             }
             return Ok(Some(()));
@@ -2512,7 +3178,7 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
                     let target_col = preferred_col.get_or_insert(current_col);
                     let prev_line_start = buffer.line_to_byte(line_idx - 1);
                     let prev_line_len = buffer.line(line_idx - 1).len_bytes();
-                    let new_col = (*target_col).min(prev_line_len.saturating_sub(1));
+                    let new_col = (*target_col).min(prev_line_len);
                     prev_line_start + new_col
                 } else { pos }
             }
@@ -2523,7 +3189,7 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
                     let target_col = preferred_col.get_or_insert(current_col);
                     let next_line_start = buffer.line_to_byte(line_idx + 1);
                     let next_line_len = buffer.line(line_idx + 1).len_bytes();
-                    let new_col = (*target_col).min(next_line_len.saturating_sub(1));
+                    let new_col = (*target_col).min(next_line_len);
                     next_line_start + new_col
                 } else { pos }
             }
@@ -2809,15 +3475,25 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
             match (motion, direction) {
                 (Motion::Char, Direction::Backward) => {
                     if cursor.head > 0 {
-                        self.buffer.remove(cursor.head - 1..cursor.head);
-                        cursor.head -= 1;
-                        local_offset -= 1;
+                        let cur_char_idx = self.buffer.byte_to_char(cursor.head);
+                        let prev_char_idx = cur_char_idx.saturating_sub(1);
+                        let prev_byte = self.buffer.char_to_byte(prev_char_idx);
+                        let removed = cursor.head.saturating_sub(prev_byte);
+                        self.buffer.remove(prev_byte..cursor.head);
+                        cursor.head = prev_byte;
+                        local_offset -= removed as isize;
                     }
                 }
                 (Motion::Char, Direction::Forward) => {
                     if cursor.head < self.buffer.len_bytes() {
-                        self.buffer.remove(cursor.head..cursor.head + 1);
-                        local_offset -= 1;
+                        let cur_char_idx = self.buffer.byte_to_char(cursor.head);
+                        let next_char_idx = cur_char_idx + 1;
+                        if next_char_idx <= self.buffer.len_chars() {
+                            let next_byte = self.buffer.char_to_byte(next_char_idx);
+                            let removed = next_byte.saturating_sub(cursor.head);
+                            self.buffer.remove(cursor.head..next_byte);
+                            local_offset -= removed as isize;
+                        }
                     }
                 }
                 (Motion::Word, Direction::Backward) => {
@@ -3183,6 +3859,195 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         }
     }
 
+    fn skip_next_occurrence(&mut self) {
+        if self.cursors.is_empty() {
+            return;
+        }
+        // Remove current selection if any (prefer dropping main cursor)
+        if self.cursors.len() > 1 {
+            self.cursors.remove(self.main_cursor_idx);
+            if self.main_cursor_idx >= self.cursors.len() {
+                self.main_cursor_idx = self.cursors.len().saturating_sub(1);
+            }
+            // Move to next based on last cursor after removal
+            self.select_next_occurrence();
+            return;
+        }
+
+        // Single selection: move it to the next occurrence instead of clearing it
+        let (start, end) = {
+            let cur = &self.cursors[self.main_cursor_idx];
+            if let Some(anchor) = cur.anchor {
+                (anchor.min(cur.head), anchor.max(cur.head))
+            } else {
+                // If no selection yet, first select the word under cursor
+                self.select_next_occurrence();
+                return;
+            }
+        };
+
+        if let Some((next_start, next_end)) = self.find_next_occurrence_range(start, end) {
+            let cur = &mut self.cursors[self.main_cursor_idx];
+            cur.anchor = Some(next_start);
+            cur.head = next_end;
+            cur.preferred_column = None;
+        }
+    }
+
+    fn find_next_occurrence_range(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        if start >= end || end > self.buffer.len_bytes() {
+            return None;
+        }
+        let needle = self.buffer.slice(start..end).to_string();
+        if needle.is_empty() {
+            return None;
+        }
+        let search_start = end;
+        let remaining = self.buffer.slice(search_start..);
+        let remaining_str = remaining.to_string();
+        remaining_str.find(&needle).map(|idx| {
+            let s = search_start + idx;
+            (s, s + needle.len())
+        })
+    }
+
+    fn expand_selection(&mut self) {
+        if self.cursors.is_empty() {
+            return;
+        }
+        let text = self.buffer.to_string();
+        let (head, anchor_opt) = {
+            let cur = &self.cursors[self.main_cursor_idx];
+            (cur.head, cur.anchor)
+        };
+
+        let (start, end) = anchor_opt.map(|a| (a.min(head), a.max(head))).unwrap_or((head, head));
+
+        let new_range = if start == end {
+            self.word_bounds(head)
+        } else {
+            let (line_start, line_end) = self.line_bounds(head, &text);
+            if start > line_start || end < line_end {
+                (line_start, line_end)
+            } else {
+                let (para_start, para_end) = self.paragraph_bounds(head, &text);
+                if start > para_start || end < para_end {
+                    (para_start, para_end)
+                } else {
+                    (0, text.len())
+                }
+            }
+        };
+
+        let cur = &mut self.cursors[self.main_cursor_idx];
+        cur.anchor = Some(new_range.0);
+        cur.head = new_range.1;
+        cur.preferred_column = None;
+    }
+
+    fn shrink_selection(&mut self) {
+        if self.cursors.is_empty() {
+            return;
+        }
+        let (head, has_anchor) = {
+            let cur = &self.cursors[self.main_cursor_idx];
+            (cur.head, cur.anchor.is_some())
+        };
+        if !has_anchor {
+            return;
+        }
+        let (word_start, word_end) = self.word_bounds(head);
+        let cur = &mut self.cursors[self.main_cursor_idx];
+        if word_start == word_end {
+            cur.anchor = None;
+        } else {
+            cur.anchor = Some(word_start);
+            cur.head = word_end;
+        }
+        cur.preferred_column = None;
+    }
+
+    fn word_bounds(&self, byte_idx: usize) -> (usize, usize) {
+        let mut start = byte_idx;
+        let mut end = byte_idx;
+        while start > 0 {
+            let prev_char_idx = self.buffer.byte_to_char(start).saturating_sub(1);
+            let prev = self.buffer.char(prev_char_idx);
+            if !prev.is_alphanumeric() && prev != '_' { break; }
+            start -= prev.len_utf8();
+        }
+        while end < self.buffer.len_bytes() {
+            let next = self.buffer.char(self.buffer.byte_to_char(end));
+            if !next.is_alphanumeric() && next != '_' { break; }
+            end += next.len_utf8();
+        }
+        (start, end)
+    }
+
+    fn line_bounds(&self, byte_idx: usize, text: &str) -> (usize, usize) {
+        let start = text[..byte_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let end = text[byte_idx..].find('\n').map(|i| byte_idx + i).unwrap_or(text.len());
+        (start, end)
+    }
+
+    fn paragraph_bounds(&self, byte_idx: usize, text: &str) -> (usize, usize) {
+        let before = &text[..byte_idx];
+        let after = &text[byte_idx..];
+        let para_start = before.rfind("\n\n").map(|i| i + 2).unwrap_or(0);
+        let para_end = after.find("\n\n").map(|i| byte_idx + i).unwrap_or(text.len());
+        (para_start, para_end)
+    }
+
+    fn move_line_up(&mut self) {
+        self.move_line_internal(true);
+    }
+
+    fn move_line_down(&mut self) {
+        self.move_line_internal(false);
+    }
+
+    fn move_line_internal(&mut self, up: bool) {
+        if self.cursors.is_empty() {
+            return;
+        }
+        let text = self.buffer.to_string();
+        let head = self.cursors[self.main_cursor_idx].head;
+        let (cur_start, _cur_end, cur_end_with_nl) = {
+            let start = text[..head].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let end = text[head..].find('\n').map(|i| head + i).unwrap_or(text.len());
+            let end_with_nl = if end < text.len() { end + 1 } else { end };
+            (start, end, end_with_nl)
+        };
+
+        if up {
+            if cur_start == 0 { return; }
+            let prev_start = text[..cur_start - 1].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let prev_end_with_nl = cur_start;
+            let prev_line = &text[prev_start..prev_end_with_nl];
+            let cur_line = &text[cur_start..cur_end_with_nl];
+            let new_text = format!("{}{}{}{}", &text[..prev_start], cur_line, prev_line, &text[cur_end_with_nl..]);
+            let offset_in_line = head.saturating_sub(cur_start);
+            let new_head = prev_start + offset_in_line;
+            self.buffer = Rope::from_str(&new_text);
+            self.cursors = vec![Cursor::new(new_head)];
+            self.main_cursor_idx = 0;
+        } else {
+            if cur_end_with_nl >= text.len() { return; }
+            let next_end = text[cur_end_with_nl..].find('\n').map(|i| cur_end_with_nl + i).unwrap_or(text.len());
+            let next_end_with_nl = if next_end < text.len() { next_end + 1 } else { next_end };
+            let next_line = &text[cur_end_with_nl..next_end_with_nl];
+            let cur_line = &text[cur_start..cur_end_with_nl];
+            let new_text = format!("{}{}{}{}", &text[..cur_start], next_line, cur_line, &text[next_end_with_nl..]);
+            let offset_in_line = head.saturating_sub(cur_start);
+            let new_head = cur_start + next_line.len() + offset_in_line;
+            self.buffer = Rope::from_str(&new_text);
+            self.cursors = vec![Cursor::new(new_head)];
+            self.main_cursor_idx = 0;
+        }
+        self.modified = true;
+        self.mark_tree_dirty();
+    }
+
     fn get_text_object_range(&self, pos: usize, obj: TextObject, scope: SelectionScope) -> (usize, usize) {
         match obj {
             TextObject::Word => {
@@ -3426,6 +4291,394 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         self.modified = true;
         self.mark_tree_dirty();
         self.merge_cursors();
+    }
+
+    fn perform_surround_command(&mut self, key: &str, include_bounds: bool) {
+        let has_selection = self.cursors.iter().any(|c| c.anchor.is_some());
+
+        match key {
+            "t" | "T" => {
+                if has_selection {
+                    self.apply_try_catch(key == "T");
+                }
+            }
+            "i" | "I" => {
+                if has_selection {
+                    self.apply_if_else(key == "I");
+                }
+            }
+            _ => {
+                if has_selection {
+                    self.surround_tag(key);
+                } else {
+                    self.select_surrounding(key, include_bounds);
+                }
+            }
+        }
+    }
+
+    fn select_surrounding(&mut self, key: &str, include_bounds: bool) {
+        let (open, close) = self.surround_pair(key);
+        let text = self.buffer.to_string();
+        let cur = &self.cursors[self.main_cursor_idx];
+        let pos = cur.head.min(text.len());
+        if let Some((start, end)) = Self::find_surrounding_bounds(&text, pos, open, close) {
+            let (sel_start, sel_end) = if include_bounds {
+                (start, end)
+            } else {
+                (start + open.len_utf8(), end.saturating_sub(close.len_utf8()))
+            };
+            if sel_start <= sel_end {
+                let c = &mut self.cursors[self.main_cursor_idx];
+                c.anchor = Some(sel_start);
+                c.head = sel_end;
+            }
+            return;
+        }
+        // If not found with cursor inside, try forward search for the next pair
+        if let Some((start, end)) = Self::find_next_surrounding_bounds(&text, pos, open, close) {
+            let (sel_start, sel_end) = if include_bounds {
+                (start, end)
+            } else {
+                (start + open.len_utf8(), end.saturating_sub(close.len_utf8()))
+            };
+            if sel_start <= sel_end {
+                let c = &mut self.cursors[self.main_cursor_idx];
+                c.anchor = Some(sel_start);
+                c.head = sel_end;
+            }
+        }
+    }
+
+    fn surround_pair(&self, key: &str) -> (char, char) {
+        if key.chars().count() == 1 {
+            let c = key.chars().next().unwrap();
+            match c {
+                '(' | ')' => ('(', ')'),
+                '[' | ']' => ('[', ']'),
+                '{' | '}' => ('{', '}'),
+                '<' | '>' => ('<', '>'),
+                '"' => ('"', '"'),
+                '\'' => ('\'', '\''),
+                '`' => ('`', '`'),
+                _ => (c, c),
+            }
+        } else {
+            ('<', '>')
+        }
+    }
+
+    fn find_surrounding_bounds(text: &str, pos: usize, open: char, close: char) -> Option<(usize, usize)> {
+        let symmetric = open == close;
+        if symmetric {
+            // Find nearest same-quote pair around cursor
+            let left = text[..pos].rfind(open)?;
+            let right_rel = text[pos..].find(close)?;
+            let right = pos + right_rel + close.len_utf8();
+            if right > left { return Some((left, right)); }
+            return None;
+        }
+
+        //Find matching open to the left with nesting
+        let mut depth = 0;
+        let mut open_idx = None;
+        for (i, ch) in text[..pos].char_indices().rev() {
+            if ch == close {
+                depth += 1;
+            } else if ch == open {
+                if depth == 0 {
+                    open_idx = Some(i);
+                    break;
+                } else {
+                    depth -= 1;
+                }
+            }
+        }
+        let open_idx = open_idx?;
+
+        //Find matching close to the right starting at open_idx
+        let mut depth = 0;
+        let mut close_idx = None;
+        let mut iter = text.char_indices();
+        while let Some((i, ch)) = iter.next() {
+            if i < open_idx {
+                continue;
+            }
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i + ch.len_utf8());
+                    break;
+                }
+            }
+        }
+        close_idx.map(|c| (open_idx, c))
+    }
+
+    fn find_next_surrounding_bounds(text: &str, pos: usize, open: char, close: char) -> Option<(usize, usize)> {
+        let symmetric = open == close;
+        if symmetric {
+            let start = text[pos..].find(open)? + pos;
+            let end_rel = text[start + open.len_utf8()..].find(close)?;
+            let end = start + open.len_utf8() + end_rel + close.len_utf8();
+            return Some((start, end));
+        }
+        let mut depth = 0usize;
+        let mut open_idx = None;
+        let mut iter = text.char_indices().skip_while(|(i, _)| *i < pos);
+        while let Some((i, ch)) = iter.next() {
+            if ch == open {
+                if depth == 0 { open_idx = Some(i); }
+                depth += 1;
+            } else if ch == close && depth > 0 {
+                depth -= 1;
+                if depth == 0 {
+                    let start = open_idx?;
+                    return Some((start, i + ch.len_utf8()));
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_try_catch(&mut self, store_var: bool) {
+        let lang = self.current_language_kind();
+        let mut new_cursors = Vec::new();
+        self.prepare_snapshot(SnapshotKind::Other);
+        let mut selections: Vec<(usize, usize)> = self
+            .cursors
+            .iter()
+            .filter_map(|c| c.anchor.map(|a| (a.min(c.head), a.max(c.head))))
+            .collect();
+        selections.sort_by(|a, b| b.0.cmp(&a.0)); //process from end
+
+        for (start, end) in selections {
+            let sel = self.buffer.slice(start..end).to_string();
+            let indent = self.line_indent_at(start);
+
+            let (wrapped, cursor_offset) = match lang {
+                LanguageKind::Python => self.try_template_python(&sel, &indent, store_var),
+                LanguageKind::CLike => self.try_template_clike(&sel, &indent, store_var),
+                LanguageKind::Other => self.try_template_clike(&sel, &indent, store_var),
+            };
+
+            self.buffer.remove(start..end);
+            self.buffer.insert(start, &wrapped);
+            new_cursors.push(start + cursor_offset);
+        }
+
+        if let Some(&head) = new_cursors.first() {
+            self.cursors = vec![Cursor::new(head)];
+            self.main_cursor_idx = 0;
+        }
+        self.modified = true;
+        self.mark_tree_dirty();
+    }
+
+    fn apply_if_else(&mut self, with_else: bool) {
+        let lang = self.current_language_kind();
+        let mut new_cursors = Vec::new();
+        self.prepare_snapshot(SnapshotKind::Other);
+        let mut selections: Vec<(usize, usize)> = self
+            .cursors
+            .iter()
+            .filter_map(|c| c.anchor.map(|a| (a.min(c.head), a.max(c.head))))
+            .collect();
+        selections.sort_by(|a, b| b.0.cmp(&a.0));
+
+        for (start, end) in selections {
+            let sel = self.buffer.slice(start..end).to_string();
+            let indent = self.line_indent_at(start);
+            let (wrapped, cursor_offset) = match lang {
+                LanguageKind::Python => self.if_template_python(&sel, &indent, with_else),
+                LanguageKind::CLike => self.if_template_clike(&sel, &indent, with_else),
+                LanguageKind::Other => self.if_template_clike(&sel, &indent, with_else),
+            };
+            self.buffer.remove(start..end);
+            self.buffer.insert(start, &wrapped);
+            new_cursors.push(start + cursor_offset);
+        }
+
+        if let Some(&head) = new_cursors.first() {
+            self.cursors = vec![Cursor::new(head)];
+            self.main_cursor_idx = 0;
+        }
+        self.modified = true;
+        self.mark_tree_dirty();
+    }
+
+    fn line_indent_at(&self, byte_idx: usize) -> String {
+        let line_start = self.buffer.line_to_byte(self.buffer.byte_to_line(byte_idx));
+        let line = self.buffer.line(self.buffer.byte_to_line(byte_idx)).to_string();
+        let upto = byte_idx - line_start;
+        line.chars()
+            .take_while(|c| c.is_whitespace())
+            .take(upto)
+            .collect()
+    }
+
+    fn indent_block(&self, text: &str, base: &str, extra: &str) -> String {
+        text.lines()
+            .map(|l| format!("{}{}{}\n", base, extra, l))
+            .collect::<String>()
+    }
+
+    fn try_template_python(&self, body: &str, indent: &str, store_var: bool) -> (String, usize) {
+        let mut out = String::new();
+        out.push_str(indent);
+        out.push_str("try:\n");
+        let body_block = self.indent_block(body, indent, "    ");
+        out.push_str(&body_block);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(indent);
+        if store_var {
+            out.push_str("except Exception as e:\n");
+        } else {
+            out.push_str("except:\n");
+        }
+        let cursor_offset = out.len();
+        out.push_str(indent);
+        out.push_str("    ");
+        (out, cursor_offset)
+    }
+
+    fn try_template_clike(&self, body: &str, indent: &str, store_var: bool) -> (String, usize) {
+        let mut out = String::new();
+        out.push_str(indent);
+        out.push_str("try {\n");
+        let body_block = self.indent_block(body, indent, "    ");
+        out.push_str(&body_block);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(indent);
+        out.push_str("}\n");
+        out.push_str(indent);
+        if store_var {
+            out.push_str("catch (auto e) {\n");
+        } else {
+            out.push_str("catch () {\n");
+        }
+        let cursor_offset = out.len();
+        out.push_str(indent);
+        out.push_str("    \n");
+        out.push_str(indent);
+        out.push_str("}\n");
+        (out, cursor_offset)
+    }
+
+    fn if_template_python(&self, body: &str, indent: &str, with_else: bool) -> (String, usize) {
+        let mut out = String::new();
+        out.push_str(indent);
+        out.push_str("if :\n");
+        let cursor_offset = out.len() - 2; // position after "if "
+        let body_block = self.indent_block(body, indent, "    ");
+        out.push_str(&body_block);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if with_else {
+            out.push_str(indent);
+            out.push_str("else:\n");
+            out.push_str(indent);
+            out.push_str("    \n");
+        }
+        (out, cursor_offset)
+    }
+
+    fn if_template_clike(&self, body: &str, indent: &str, with_else: bool) -> (String, usize) {
+        let mut out = String::new();
+        out.push_str(indent);
+        out.push_str("if () {\n");
+        let cursor_offset = out.len() - 2; // inside parentheses
+        let body_block = self.indent_block(body, indent, "    ");
+        out.push_str(&body_block);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(indent);
+        out.push_str("}\n");
+        if with_else {
+            out.push_str(indent);
+            out.push_str("else {\n");
+            out.push_str(indent);
+            out.push_str("    \n");
+            out.push_str(indent);
+            out.push_str("}\n");
+        }
+        (out, cursor_offset)
+    }
+
+    fn current_language_kind(&self) -> LanguageKind {
+        if let Some(path) = &self.file_path {
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                let ext = ext.to_ascii_lowercase();
+                if matches!(ext.as_str(), "py" | "pyw") {
+                    return LanguageKind::Python;
+                }
+                if matches!(ext.as_str(), "c" | "cpp" | "cxx" | "cc" | "h" | "hpp" | "rs" | "java" | "js" | "ts" | "tsx" | "cs" | "go" | "kt" | "swift" | "m" | "mm") {
+                    return LanguageKind::CLike;
+                }
+            }
+        }
+        LanguageKind::Other
+    }
+
+    fn start_leap(&mut self, select: bool) {
+        self.leap_pattern.clear();
+        self.leap_targets.clear();
+        self.leap_select = select;
+        self.leap_active = true;
+        self.update_leap_targets();
+        self.mode = EditorMode::WaitingForInput { context: InputContext::LeapIncremental { select } };
+        self.update_leap_status(select);
+    }
+
+    fn update_leap_targets(&mut self) {
+        self.leap_targets.clear();
+        if self.leap_pattern.is_empty() {
+            return;
+        }
+        for range in &self.visible_ranges {
+            let slice = self.buffer.slice(range.clone()).to_string();
+            let mut offset = 0;
+            while let Some(idx) = slice[offset..].find(&self.leap_pattern) {
+                let abs = range.start + offset + idx;
+                self.leap_targets.push(abs);
+                offset += idx + self.leap_pattern.len().max(1);
+            }
+        }
+    }
+
+    fn update_leap_status(&mut self, select: bool) {
+        if !self.leap_active {
+            return;
+        }
+        self.input_status_message = format!("Leap{}: {} ({})", if select { " Select" } else { "" }, self.leap_pattern, self.leap_targets.len());
+        if self.leap_targets.is_empty() && !self.leap_pattern.is_empty() {
+            self.leap_active = false;
+            self.mode = EditorMode::Normal;
+            self.input_status_message.clear();
+        }
+    }
+
+    fn jump_to_leap_target(&mut self, idx: usize, select: bool) {
+        if let Some(&pos) = self.leap_targets.get(idx) {
+            let cur = &mut self.cursors[self.main_cursor_idx];
+            if select {
+                cur.anchor.get_or_insert(cur.head);
+            } else {
+                cur.anchor = None;
+            }
+            cur.head = pos;
+        }
+        self.leap_active = false;
+        self.mode = EditorMode::Normal;
+        self.input_status_message.clear();
     }
 
     fn find_next(&mut self, reverse: bool) {
@@ -3731,7 +4984,7 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
                 }
             } else {
                 //Open file
-                if let Err(e) = self.open_with_root(entry.path, false) {
+                if let Err(e) = self.open_with_root(entry.path, false, true) {
                     self.status_message = format!("Error opening: {}", e);
                 } else {
                     self.status_message = "Opened!".to_string();
@@ -3762,6 +5015,19 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         if self.show_terminal {
             self.ensure_terminal_pty(self.terminal_active_tab);
         }
+    }
+
+    fn reset_terminals(&mut self) {
+        self.terminal_tabs = vec![TerminalTab {
+            title: "bash".to_string(),
+            buffer: Arc::new(Mutex::new(Vec::new())),
+            parsed_offset: 0,
+            screen: TerminalScreen::new(80, 24),
+            cwd: self.explorer_root.clone(),
+            parser: VteParser::new(),
+        }];
+        self.terminal_ptys = vec![None];
+        self.terminal_active_tab = 0;
     }
 
     pub fn focus_terminal(&mut self) {

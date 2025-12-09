@@ -74,7 +74,10 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, state: &m
             state::EditorMode::Normal => {
                 execute!(std::io::stdout(), crossterm::cursor::SetCursorStyle::SteadyBar)?;
             }
-            state::EditorMode::Prompt { .. } | state::EditorMode::WaitingForInput { .. } | state::EditorMode::InlineInput { .. } => {
+            state::EditorMode::Prompt { .. }
+            | state::EditorMode::WaitingForInput { .. }
+            | state::EditorMode::InlineInput { .. }
+            | state::EditorMode::ConfirmUnsaved { .. } => {
                 execute!(std::io::stdout(), crossterm::cursor::SetCursorStyle::SteadyUnderScore)?;
             }
         }
@@ -88,6 +91,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, state: &m
         if event::poll(std::time::Duration::from_millis(16))? {
             match event::read()? {
                 Event::Key(key) => {
+                    let Some(key) = state.apply_modifier_latch(key) else { continue; };
                     //Handle terminal input when focused
                     if state.terminal_focused && state.show_terminal {
                         use crossterm::event::{KeyCode, KeyModifiers};
