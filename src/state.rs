@@ -1682,7 +1682,10 @@ impl EditorState {
         let cfg_idx = match self.lsp.find_config_for_ext(ext) {
             Some(idx) => idx,
             None => {
-                self.lsp_session = None;
+                // No LSP for this file type - shut down any existing session
+                if let Some(session) = self.lsp_session.take() {
+                    session.shutdown();
+                }
                 self.lsp_uri = None;
                 self.lsp_diagnostics.clear();
                 return;
@@ -1695,6 +1698,12 @@ impl EditorState {
                 "LSP {} not installed. Run install command manually.",
                 self.lsp.configs[cfg_idx].name
             ));
+            // Shut down any existing session since we can't use the right one
+            if let Some(session) = self.lsp_session.take() {
+                session.shutdown();
+            }
+            self.lsp_uri = None;
+            self.lsp_diagnostics.clear();
             return;
         }
 
@@ -1708,13 +1717,19 @@ impl EditorState {
             .map(|p| format!("file://{}", p.display()))
             .unwrap_or_else(|| "file:///".to_string());
 
-        // Only restart if different server or no session
+        // Check if we need to restart (different server type)
         let need_restart = match &self.lsp_session {
             Some(sess) => sess.server_name != cfg.name,
             None => true,
         };
 
         if need_restart {
+            // Shut down the old session first
+            if let Some(old_session) = self.lsp_session.take() {
+                old_session.shutdown();
+            }
+            self.lsp_diagnostics.clear();
+            
             self.lsp_session = match crate::lsp::LspSession::start(cfg, root_uri) {
                 Ok(sess) => {
                     self.set_status_message(format!("LSP: {} started", cfg.name));

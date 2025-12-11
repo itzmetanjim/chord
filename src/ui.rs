@@ -491,21 +491,9 @@ fn render_editor(f: &mut Frame, state: &mut EditorState, area: Rect, set_cursor:
     let cursor_line = state.buffer.byte_to_line(main_cursor_head);
     let cursor_wrap = state.wrap_index_for_byte(cursor_line, main_cursor_head, content_width);
 
-    //If the cursor is outside the current viewport, jump scroll to it immediately
-    let (top_line, top_wrap) = (state.scroll_line, state.scroll_wrap);
-    let (bottom_line, bottom_wrap) = state.advance_visual_position(
-        top_line,
-        top_wrap,
-        visible_rows.saturating_sub(1),
-        content_width,
-    );
-    let cursor_above = cursor_line < top_line || (cursor_line == top_line && cursor_wrap < top_wrap);
-    let cursor_below = cursor_line > bottom_line || (cursor_line == bottom_line && cursor_wrap > bottom_wrap);
-    if cursor_above || cursor_below {
-        state.scroll_line = cursor_line;
-        state.scroll_wrap = cursor_wrap;
-        state.clamp_scroll_position(content_width);
-    }
+    // Note: We no longer force-scroll to cursor here. 
+    // The cursor can go off-screen when scrolling manually.
+    // Cursor movement actions should handle ensuring visibility themselves.
 
     let (_bottom_line, _bottom_wrap) = state.advance_visual_position(
         state.scroll_line,
