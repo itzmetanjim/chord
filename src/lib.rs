@@ -5,3 +5,4 @@ pub mod ui;
 pub mod icons;
 pub mod theme;
 pub mod highlight;
+pub mod lsp;

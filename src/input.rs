@@ -172,10 +172,11 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
 
         //10. PANELS
         KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => Some(Action::ToggleFileExplorer),
-        KeyCode::F(4) => Some(Action::ToggleFileExplorer), //Fallback for C-e
+        KeyCode::F(5) => Some(Action::ToggleFileExplorer), //Fallback for C-e
         KeyCode::Char('`') if key.modifiers == KeyModifiers::CONTROL => Some(Action::ToggleTerminal),
         KeyCode::Char('2') if key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT) => Some(Action::ToggleTerminal), //C-` sends C-S-2
         KeyCode::F(3) => Some(Action::ToggleTerminal), //Fallback
+        KeyCode::F(4) => Some(Action::OpenProblems), //Problems panel
 
         _ => None,
     }
@@ -370,10 +371,17 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                 }
                 _ => return, //Consume all events in menu area
             }
-        } else if matches!(mouse.kind, MouseEventKind::Down(_)) {
-            //Click outside menu closes it
+        } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            //Left-click outside menu closes it
             state.clear_context_menu();
             //Fall through to handle the click normally
+        } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right)) {
+            //Right-click outside menu closes it and opens new menu at location
+            state.clear_context_menu();
+            //Fall through to handle the right-click normally (will open new menu)
+        } else if matches!(mouse.kind, MouseEventKind::Up(_) | MouseEventKind::Moved | MouseEventKind::Drag(_)) {
+            //Consume Up/Move/Drag events while menu is open - don't let them interfere
+            return;
         }
     }
     

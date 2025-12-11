@@ -111,6 +111,7 @@ pub enum Action {
 
     ToggleFileExplorer,
     ToggleTerminal,
+    OpenProblems,
 
     NextTab,
     PrevTab,

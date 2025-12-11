@@ -301,6 +301,12 @@ pub struct EditorState {
     pub tab_scroll_offset: u16,
     pub tab_close_armed: Option<usize>,
     pub tab_press_armed: Option<usize>,
+    // LSP
+    pub lsp: crate::lsp::LspManager,
+    pub lsp_session: Option<crate::lsp::LspSession>,
+    pub lsp_uri: Option<String>,
+    pub lsp_version: i32,
+    pub lsp_diagnostics: Vec<crate::lsp::Diagnostic>,
 }
 
 pub struct TerminalTab {
@@ -1240,6 +1246,11 @@ impl EditorState {
             tab_scroll_offset: 0,
             tab_close_armed: None,
             tab_press_armed: None,
+            lsp: crate::lsp::LspManager::new(),
+            lsp_session: None,
+            lsp_uri: None,
+            lsp_version: 1,
+            lsp_diagnostics: Vec::new(),
         })
     }
 
@@ -1640,11 +1651,13 @@ impl EditorState {
     }
 
     fn configure_language_from_path(&mut self) {
-        let ext = self
+        let ext_owned = self
             .file_path
             .as_ref()
             .and_then(|p| p.extension())
-            .and_then(|e| e.to_str());
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_string());
+        let ext = ext_owned.as_deref();
         
         //Always clear the old tree when switching languages to prevent
         //tree-sitter from using incompatible tree data
@@ -1658,6 +1671,70 @@ impl EditorState {
 
         if self.parser_ready {
             self.mark_tree_dirty();
+        }
+
+        // Start LSP for this file type
+        self.start_lsp_for_extension(ext);
+    }
+
+    fn start_lsp_for_extension(&mut self, ext: Option<&str>) {
+        // Find LSP config for this extension
+        let cfg_idx = match self.lsp.find_config_for_ext(ext) {
+            Some(idx) => idx,
+            None => {
+                self.lsp_session = None;
+                self.lsp_uri = None;
+                self.lsp_diagnostics.clear();
+                return;
+            }
+        };
+
+        // Check if installed
+        if !self.lsp.is_installed(cfg_idx) {
+            self.set_status_message(format!(
+                "LSP {} not installed. Run install command manually.",
+                self.lsp.configs[cfg_idx].name
+            ));
+            return;
+        }
+
+        let cfg = &self.lsp.configs[cfg_idx];
+        
+        // Get root URI from file path
+        let root_uri = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| format!("file://{}", p.display()))
+            .unwrap_or_else(|| "file:///".to_string());
+
+        // Only restart if different server or no session
+        let need_restart = match &self.lsp_session {
+            Some(sess) => sess.server_name != cfg.name,
+            None => true,
+        };
+
+        if need_restart {
+            self.lsp_session = match crate::lsp::LspSession::start(cfg, root_uri) {
+                Ok(sess) => {
+                    self.set_status_message(format!("LSP: {} started", cfg.name));
+                    Some(sess)
+                }
+                Err(e) => {
+                    self.set_status_message(format!("LSP start failed: {}", e));
+                    None
+                }
+            };
+        }
+
+        // Send didOpen
+        if let (Some(sess), Some(path)) = (self.lsp_session.as_mut(), &self.file_path) {
+            let uri = format!("file://{}", path.display());
+            let lang_id = ext.unwrap_or("plaintext");
+            let text = self.buffer.to_string();
+            self.lsp_uri = Some(uri.clone());
+            self.lsp_version = 1;
+            sess.did_open(&uri, lang_id, self.lsp_version, &text);
         }
     }
 
@@ -1886,16 +1963,21 @@ impl EditorState {
             Action::Quit => {
                 if self.modified {
                     if self.quit_warning_shown {
+                        self.cleanup_before_quit();
                         self.should_quit = true;
                     } else {
                         self.set_status_message("Unsaved changes! Press C-q again to force quit".to_string());
                         self.quit_warning_shown = true;
                     }
                 } else {
+                    self.cleanup_before_quit();
                     self.should_quit = true;
                 }
             }
-            Action::ForceQuit => self.should_quit = true,
+            Action::ForceQuit => {
+                self.cleanup_before_quit();
+                self.should_quit = true;
+            }
             Action::Save => {
                 if self.file_path.is_none() {
                     self.enter_prompt(PromptType::SaveAs);
@@ -1906,6 +1988,7 @@ impl EditorState {
                         self.set_status_message("Saved!".to_string());
                         self.modified = false;
                         self.quit_warning_shown = false;
+                        self.lsp_send_did_save();
                     }
                 }
             }
@@ -2126,6 +2209,7 @@ impl EditorState {
             Action::RepeatFindReverse => self.find_next(true),
             Action::ToggleFileExplorer => self.toggle_file_explorer(),
             Action::ToggleTerminal => self.toggle_terminal(),
+            Action::OpenProblems => self.open_problems_tab(),
 
             Action::Debug(msg) => {
                 if msg == "OpenReplacePrompt" {
@@ -2172,6 +2256,14 @@ impl EditorState {
                         }
                     }
                     self.replace_current();
+                } else if msg == "ShowLspInfo" {
+                    let info = if let Some(sess) = &self.lsp_session {
+                        format!("LSP: {} | Root: {} | Diagnostics: {}",
+                            sess.server_name, sess.root_uri, self.lsp_diagnostics.len())
+                    } else {
+                        "No LSP server running".to_string()
+                    };
+                    self.set_status_message(info);
                 } else if msg == "Unknown command" {
                     self.set_status_message(msg);
                 } else {
@@ -2226,6 +2318,7 @@ impl EditorState {
                 "Select All".to_string(),
                 "Clear Selection".to_string(),
                 "Help".to_string(),
+                "Show LSP Info".to_string(),
             ];
         }
 
@@ -2257,7 +2350,8 @@ impl EditorState {
         if prompt_type == PromptType::Command {
             let all_commands = vec![
                 "Quit", "Force Quit", "Save", "Save As", "Open", "Find", "Replace", 
-                "Undo", "Redo", "Copy", "Cut", "Paste", "Select All", "Clear Selection", "Help"
+                "Undo", "Redo", "Copy", "Cut", "Paste", "Select All", "Clear Selection", "Help",
+                "Show LSP Info"
             ];
             let options: Vec<String> = all_commands.into_iter()
                 .filter(|cmd| cmd.to_lowercase().contains(&input.to_lowercase()))
@@ -2415,6 +2509,7 @@ impl EditorState {
                                  "Select All" => Action::SelectAll,
                                  "Clear Selection" => Action::ClearSelection,
                                  "Help" => Action::Help,
+                                 "Show LSP Info" => Action::Debug("ShowLspInfo".to_string()),
                                  _ => Action::Debug("Unknown command".to_string()),
                              });
                          }
@@ -3408,6 +3503,7 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         self.modified = true;
         self.mark_tree_dirty();
         self.merge_cursors();
+        self.lsp_send_did_change();
     }
 
     fn insert_str(&mut self, s: &str) {
@@ -4785,6 +4881,57 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
             }
         }
         self.refresh_tree_if_needed();
+        self.lsp_poll();
+    }
+
+    fn lsp_poll(&mut self) {
+        let mut diagnostics_changed = false;
+        if let Some(sess) = &self.lsp_session {
+            for ev in sess.poll_events() {
+                match ev {
+                    crate::lsp::LspEvent::Diagnostics { uri, diagnostics } => {
+                        if Some(&uri) == self.lsp_uri.as_ref() {
+                            self.lsp_diagnostics = diagnostics;
+                            diagnostics_changed = true;
+                        }
+                    }
+                    crate::lsp::LspEvent::Log(msg) => {
+                        self.set_status_message(msg);
+                    }
+                }
+            }
+        }
+        if diagnostics_changed {
+            self.update_problems_display();
+        }
+    }
+
+    fn lsp_send_did_change(&mut self) {
+        if let Some(sess) = self.lsp_session.as_mut() {
+            if let Some(uri) = self.lsp_uri.clone() {
+                self.lsp_version = self.lsp_version.saturating_add(1);
+                let text = self.buffer.to_string();
+                sess.did_change(&uri, self.lsp_version, &text);
+            }
+        }
+    }
+
+    fn lsp_send_did_save(&mut self) {
+        if let Some(sess) = self.lsp_session.as_mut() {
+            if let Some(uri) = self.lsp_uri.clone() {
+                let text = self.buffer.to_string();
+                sess.did_save(&uri, &text);
+            }
+        }
+    }
+
+    fn cleanup_before_quit(&mut self) {
+        // Shutdown LSP session cleanly
+        if let Some(session) = self.lsp_session.take() {
+            session.shutdown();
+        }
+        // PTY processes will be cleaned up when EditorState is dropped
+        self.terminal_ptys.clear();
     }
 
     fn indent(&mut self, increase: bool) {
@@ -5014,6 +5161,128 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         //Start PTY for active tab if not started
         if self.show_terminal {
             self.ensure_terminal_pty(self.terminal_active_tab);
+        }
+    }
+
+    pub fn open_problems_tab(&mut self) {
+        // Look for existing Problems tab
+        let problems_idx = self.terminal_tabs.iter().position(|t| t.title == "Problems");
+        
+        if let Some(idx) = problems_idx {
+            // Switch to existing Problems tab
+            self.terminal_active_tab = idx;
+        } else {
+            // Create new Problems tab (no PTY, just display)
+            self.terminal_tabs.push(TerminalTab {
+                title: "Problems".to_string(),
+                buffer: Arc::new(Mutex::new(Vec::new())),
+                parsed_offset: 0,
+                screen: TerminalScreen::new(80, 24),
+                cwd: self.explorer_root.clone(),
+                parser: VteParser::new(),
+            });
+            self.terminal_ptys.push(None); // No PTY for Problems
+            self.terminal_active_tab = self.terminal_tabs.len() - 1;
+        }
+        
+        // Update the Problems tab content
+        self.update_problems_display();
+        
+        // Show and focus terminal panel
+        self.show_terminal = true;
+        self.terminal_focused = true;
+    }
+
+    fn update_problems_display(&mut self) {
+        let problems_idx = match self.terminal_tabs.iter().position(|t| t.title == "Problems") {
+            Some(idx) => idx,
+            None => return,
+        };
+
+        let tab = &mut self.terminal_tabs[problems_idx];
+        let mut screen = &mut tab.screen;
+        
+        // Clear screen
+        for cell in screen.cells.iter_mut() {
+            cell.ch = ' ';
+            cell.fg = ratatui::style::Color::White;
+            cell.bg = ratatui::style::Color::Rgb(30, 30, 30);
+            cell.bold = false;
+        }
+        screen.cursor_x = 0;
+        screen.cursor_y = 0;
+
+        let width = screen.width as usize;
+        let height = screen.height as usize;
+        
+        // Get file name
+        let file_name = self.file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+
+        if self.lsp_diagnostics.is_empty() {
+            let msg = "No problems detected";
+            for (i, c) in msg.chars().enumerate() {
+                if i < width {
+                    let idx = i;
+                    screen.cells[idx].ch = c;
+                    screen.cells[idx].fg = ratatui::style::Color::Green;
+                }
+            }
+            return;
+        }
+
+        let error_count = self.lsp_diagnostics.iter().filter(|d| d.severity == Some(1)).count();
+        let warning_count = self.lsp_diagnostics.iter().filter(|d| d.severity == Some(2)).count();
+        
+        // Header line
+        let header = format!(" {} errors, {} warnings", error_count, warning_count);
+        for (i, c) in header.chars().enumerate() {
+            if i < width {
+                screen.cells[i].ch = c;
+                screen.cells[i].fg = ratatui::style::Color::White;
+                screen.cells[i].bold = true;
+            }
+        }
+
+        // List diagnostics
+        for (row, diag) in self.lsp_diagnostics.iter().enumerate().take(height - 1) {
+            let y = row + 1;
+            if y >= height {
+                break;
+            }
+            
+            let (icon, color) = match diag.severity {
+                Some(1) => ("", ratatui::style::Color::Red),
+                Some(2) => ("", ratatui::style::Color::Yellow),
+                Some(3) => ("", ratatui::style::Color::Cyan),
+                _ => ("", ratatui::style::Color::Gray),
+            };
+            
+            let line_num = diag.range.start.line + 1;
+            let col_num = diag.range.start.character + 1;
+            
+            // Truncate message
+            let max_msg = width.saturating_sub(20);
+            let msg = if diag.message.len() > max_msg {
+                format!("{}...", &diag.message[..max_msg.saturating_sub(3)])
+            } else {
+                diag.message.clone()
+            };
+            
+            let line_text = format!(" {} {}:{}:{} {}", icon, file_name, line_num, col_num, msg);
+            
+            for (col, c) in line_text.chars().enumerate() {
+                if col < width {
+                    let idx = y * width + col;
+                    if idx < screen.cells.len() {
+                        screen.cells[idx].ch = c;
+                        screen.cells[idx].fg = if col < 3 { color } else { ratatui::style::Color::White };
+                    }
+                }
+            }
         }
     }
 
