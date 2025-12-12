@@ -29,7 +29,6 @@ fn main() -> Result<()> {
         EnterAlternateScreen, 
         EnableMouseCapture,
         crossterm::cursor::SetCursorStyle::SteadyBar, //Line cursor
-        //THIS IS CRITICAL FOR YOUR SHORTCUTS (C-i vs Tab, Shift+Arrows)
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES |
             KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES

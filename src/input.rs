@@ -178,6 +178,11 @@ pub fn get_action(key: KeyEvent) -> Option<Action> {
         KeyCode::F(3) => Some(Action::ToggleTerminal), //Fallback
         KeyCode::F(4) => Some(Action::OpenProblems), //Problems panel
 
+        //11. SCROLL & TABS
+        KeyCode::Char(';') if key.modifiers == KeyModifiers::ALT => Some(Action::ScrollUp),
+        KeyCode::Char('\'') if key.modifiers == KeyModifiers::ALT => Some(Action::ScrollDown),
+        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => Some(Action::CloseTab),
+
         _ => None,
     }
 }
@@ -773,6 +778,13 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
     let mx = mouse.column;
     let my = mouse.row;
 
+    // Track which panel is hovered for keyboard scroll commands
+    state.explorer_hovered = if let Some(exp_area) = explorer_area {
+        mx >= exp_area.x && mx < exp_area.x + exp_area.width 
+            && my >= exp_area.y && my < exp_area.y + exp_area.height
+    } else {
+        false
+    };
     //Handle drag start/stop and live resize for explorer/terminal dividers
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -834,12 +846,24 @@ pub fn handle_mouse(mouse: crossterm::event::MouseEvent, state: &mut EditorState
                     if my > exp_area.y {
                         let row = (my - exp_area.y - 1) as usize; //-1 for header
                         let index = state.explorer_scroll + row;
+                        let visible_height = (exp_area.height.saturating_sub(1)) as usize; // -1 for header
                         if index < state.explorer_entries.len() {
                             if state.explorer_selected == index {
                                 //Double click - toggle/open
                                 state.explorer_toggle_or_open();
                             } else {
                                 state.explorer_selected = index;
+                                // Auto-scroll if clicking top or bottom visible item
+                                if row == 0 && state.explorer_scroll > 0 {
+                                    // Clicked topmost visible - scroll up to center it
+                                    let scroll_amount = visible_height / 2;
+                                    state.explorer_scroll = state.explorer_scroll.saturating_sub(scroll_amount);
+                                } else if row == visible_height.saturating_sub(1) && index + 1 < state.explorer_entries.len() {
+                                    // Clicked bottommost visible - scroll down to center it
+                                    let scroll_amount = visible_height / 2;
+                                    let max_scroll = state.explorer_entries.len().saturating_sub(visible_height);
+                                    state.explorer_scroll = (state.explorer_scroll + scroll_amount).min(max_scroll);
+                                }
                             }
                         }
                     }

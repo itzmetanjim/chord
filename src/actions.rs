@@ -112,9 +112,12 @@ pub enum Action {
     ToggleFileExplorer,
     ToggleTerminal,
     OpenProblems,
+    ScrollUp,
+    ScrollDown,
 
     NextTab,
     PrevTab,
+    CloseTab,
     ConfirmSave,
     ConfirmDontSave,
     ConfirmCancel,

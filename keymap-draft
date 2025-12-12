@@ -152,15 +152,24 @@ M-S-z               : Repeat Find Reverse (Previous Match)
 
 # 10. PANELS & UI
 C-e                 : Toggle File Explorer Sidebar
-F4                  : Toggle File Explorer Sidebar (Fallback)
+F5                  : Toggle File Explorer Sidebar (Fallback)
 C-`                 : Toggle Terminal Panel
 C-S-2               : Toggle Terminal Panel (C-` alternative)
 F3                  : Toggle Terminal Panel (Fallback)
+F4                  : Open Problems Panel
+
+# 11. SCROLL
+M-;                 : Scroll Up (scrolls explorer if hovered, else editor)
+M-'                 : Scroll Down (scrolls explorer if hovered, else editor)
+
+# 12. TABS
+C-w                 : Close Current Tab (prompts if unsaved)
 
 # File Explorer (Mouse):
 Click file          : Select (first click), Open (second click)
 Click folder        : Select (first click), Expand/Collapse (second click)
 Scroll              : Navigate entries
+Click top/bottom    : Auto-scroll to center the clicked item
 
 # Terminal (when focused):
 Click terminal      : Focus terminal for input

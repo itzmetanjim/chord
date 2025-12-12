@@ -279,6 +279,7 @@ pub struct EditorState {
     pub show_file_explorer: bool,
     pub show_terminal: bool,
     pub terminal_focused: bool,
+    pub explorer_hovered: bool,
     pub explorer_width: u16,
     pub terminal_height: u16,
     pub dragging_panel: Option<PanelDrag>,
@@ -1219,6 +1220,7 @@ impl EditorState {
             show_file_explorer: false,
             show_terminal: false,
             terminal_focused: false,
+            explorer_hovered: false,
             explorer_width: 30,
             terminal_height: 12,
             dragging_panel: None,
@@ -1271,6 +1273,67 @@ impl EditorState {
         if self.scroll_wrap >= wrap_count {
             self.scroll_wrap = wrap_count - 1;
         }
+    }
+
+    pub fn ensure_cursor_visible(&mut self) {
+        let content_width = 80usize; 
+        let visible_rows = 24usize;
+        let main_cursor_head = self.cursors[self.main_cursor_idx].head;
+        let cursor_line = self.buffer.byte_to_line(main_cursor_head);
+        let cursor_wrap = self.wrap_index_for_byte(cursor_line, main_cursor_head, content_width);
+        let (top_line, top_wrap) = (self.scroll_line, self.scroll_wrap);
+        let (bottom_line, bottom_wrap) = self.advance_visual_position(
+            top_line,
+            top_wrap,
+            visible_rows.saturating_sub(1),
+            content_width,
+        );
+        let cursor_above = cursor_line < top_line || (cursor_line == top_line && cursor_wrap < top_wrap);
+        let cursor_below = cursor_line > bottom_line || (cursor_line == bottom_line && cursor_wrap > bottom_wrap);
+
+        if cursor_above {
+            // Cursor went above viewport - scroll up to show it
+            self.scroll_line = cursor_line;
+            self.scroll_wrap = cursor_wrap;
+        } else if cursor_below {
+            // Cursor went below viewport - scroll down to show cursor at bottom
+            let (new_line, new_wrap) = self.retreat_visual_position(
+                cursor_line,
+                cursor_wrap,
+                visible_rows.saturating_sub(1),
+                content_width,
+            );
+            self.scroll_line = new_line;
+            self.scroll_wrap = new_wrap;
+        }
+        self.clamp_scroll_position(content_width);
+    }
+
+    /// Scroll the viewport by a number of rows (positive = down, negative = up).
+    /// This does NOT move the cursor.
+    pub fn scroll_viewport(&mut self, rows: isize) {
+        let content_width = 80usize; // Approximate
+
+        if rows > 0 {
+            let (new_line, new_wrap) = self.advance_visual_position(
+                self.scroll_line,
+                self.scroll_wrap,
+                rows as usize,
+                content_width,
+            );
+            self.scroll_line = new_line;
+            self.scroll_wrap = new_wrap;
+        } else if rows < 0 {
+            let (new_line, new_wrap) = self.retreat_visual_position(
+                self.scroll_line,
+                self.scroll_wrap,
+                (-rows) as usize,
+                content_width,
+            );
+            self.scroll_line = new_line;
+            self.scroll_wrap = new_wrap;
+        }
+        self.clamp_scroll_position(content_width);
     }
 
     pub(crate) fn wrap_segments_for_line(&self, line_idx: usize, content_width: usize) -> Vec<(usize, usize)> {
@@ -2048,7 +2111,7 @@ impl EditorState {
             Action::OpenInExternal => self.open_in_external(),
             Action::ExplorerReload => self.explorer_reload(),
             Action::ExplorerCollapse => self.explorer_collapse_all(),
-            Action::Help => self.set_status_message("Help: C-q Quit, C-s Save, C-o Open, C-S-s SaveAs".to_string()),
+            Action::Help => self.set_status_message("C-e/F5:Explorer, F3:Terminal, F4:Errors, ESC fixes some menus".to_string()),
             Action::Redraw => { /* Just triggers redraw in main loop */ },
             Action::PromptCancel | Action::PromptExit => { /* handled inside prompt mode */ },
             Action::CommandPalette => self.enter_prompt(PromptType::Command),
@@ -2088,8 +2151,34 @@ impl EditorState {
                 self.set_status_message("Cleared".to_string());
             }
             
-            Action::Move(motion, direction) => self.move_cursors(motion, direction, false),
-            Action::Select(motion, direction) => self.move_cursors(motion, direction, true),
+            Action::Move(motion, direction) => {
+                self.move_cursors(motion, direction, false);
+                self.ensure_cursor_visible();
+            }
+            Action::Select(motion, direction) => {
+                self.move_cursors(motion, direction, true);
+                self.ensure_cursor_visible();
+            }
+            Action::ScrollUp => {
+                if self.show_file_explorer && self.explorer_hovered {
+                    // Scroll explorer
+                    self.explorer_scroll = self.explorer_scroll.saturating_sub(3);
+                } else {
+                    self.scroll_viewport(-3);
+                }
+            }
+            Action::ScrollDown => {
+                if self.show_file_explorer && self.explorer_hovered {
+                    // Scroll explorer
+                    let max_scroll = self.explorer_entries.len().saturating_sub(10);
+                    self.explorer_scroll = (self.explorer_scroll + 3).min(max_scroll);
+                } else {
+                    self.scroll_viewport(3);
+                }
+            }
+            Action::CloseTab => {
+                self.request_close_tab(self.active_tab_index);
+            }
             Action::BlockSelect(motion, direction) => self.block_select(motion, direction),
             Action::AddCursor(motion, direction) => self.add_cursor(motion, direction),
             Action::SelectNextOccurrence => self.select_next_occurrence(),
@@ -2107,8 +2196,14 @@ impl EditorState {
                 }
             }
             
-            Action::InsertChar(c) => self.insert_char(c),
-            Action::InsertNewline => self.insert_char('\n'),
+            Action::InsertChar(c) => {
+                self.insert_char(c);
+                self.ensure_cursor_visible();
+            }
+            Action::InsertNewline => {
+                self.insert_char('\n');
+                self.ensure_cursor_visible();
+            }
             Action::InsertTab => {
                 let has_selection = self.cursors.iter().any(|c| c.anchor.is_some());
                 if has_selection {
@@ -2116,9 +2211,16 @@ impl EditorState {
                 } else {
                     self.insert_str("    ");
                 }
+                self.ensure_cursor_visible();
             },
-            Action::Delete(motion, direction) => self.delete(motion, direction),
-            Action::DeleteTextObject(obj, scope) => self.delete_text_object(obj, scope),
+            Action::Delete(motion, direction) => {
+                self.delete(motion, direction);
+                self.ensure_cursor_visible();
+            }
+            Action::DeleteTextObject(obj, scope) => {
+                self.delete_text_object(obj, scope);
+                self.ensure_cursor_visible();
+            }
             
             Action::SelectTextObject(obj, scope) => self.select_text_object(obj, scope),
             
