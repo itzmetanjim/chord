@@ -5,6 +5,15 @@ After cloning the repository (or pulling new changes), make sure to initialize/u
 git submodule update --init --recursive
 ```
 first release! download binaries from https://github.com/itzmetanjim/shelledit/releases/tag/v0.1.0n
+
+# linux install
+**NOTE** Regardless of platform you need to install a Nerd Font and set it up for your terminal. 
+Unless your terminal only supports monospace, use `NerdFont` and not `NerdFontMono`. So `RobotoMonoNerdFont` instead of `RobotoMonoNerdFontMono`. `NerdFontMono` has small icons while `NerdFont` icons span 2 charecters
+```bash
+wget https://github.com/itzmetanjim/shelledit/raw/refs/heads/main/shelledit
+sudo cp shelledit /usr/bin
+sudo chmod +x /usr/bin/shelledit
+```
 # features:
 ## general
 - a full-fledged IDE
