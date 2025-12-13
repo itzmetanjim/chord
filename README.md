@@ -1,19 +1,42 @@
-
-After cloning the repository (or pulling new changes), make sure to initialize/update the grammar submodules before building:
-
-```
-git submodule update --init --recursive
-```
-first release! download binaries from https://github.com/itzmetanjim/shelledit/releases/tag/v0.1.0n
-
-# linux install
+# installation
 **NOTE** Regardless of platform you need to install a Nerd Font and set it up for your terminal. 
 Unless your terminal only supports monospace, use `NerdFont` and not `NerdFontMono`. So `RobotoMonoNerdFont` instead of `RobotoMonoNerdFontMono`. `NerdFontMono` has small icons while `NerdFont` icons span 2 charecters
+## gnu+linux
+
+
+**Copy this into a terminal**
 ```bash
 wget https://github.com/itzmetanjim/shelledit/raw/refs/heads/main/shelledit
 sudo cp shelledit /usr/bin
 sudo chmod +x /usr/bin/shelledit
 ```
+
+**recommended**: copy it to `/usr/bin`.  that way, you dont have to be in that directory and you can type `shelledit` anywhere like a command.
+
+## windows
+
+**Windows support is untested!**
+Copy this into `cmd`/`Command Prompt` administrator:
+```bash
+curl -L -o "%TEMP%\shelledit. exe" "https://github.com/itzmetanjim/shelledit/raw/refs/heads/main/shelledit.exe" && (if not exist "C:\bin" mkdir "C:\bin") && copy "%TEMP%\shelledit.exe" "C:\bin\shelledit.exe" && setx PATH "%PATH%;C:\bin" && setx \M PATH "%PATH%;C:\bin" 
+```
+Or PowerShell (also as admin):
+```
+Invoke-WebRequest -Uri "https://github.com/itzmetanjim/shelledit/raw/refs/heads/main/shelledit.exe" -OutFile "$env:TEMP\shelledit.exe"; if (!(Test-Path "C:\bin")) { New-Item -ItemType Directory -Path "C:\bin" }; Copy-Item "$env:TEMP\shelledit.exe" "C:\bin\shelledit.exe"; [Environment]::SetEnvironmentVariable("Path", $env:Path + ";C:\bin", "User"); [Environment]::SetEnvironmentVariable("Path", $env:Path + ";C:\bin", "Machine")
+```
+If you run any of these as user and not admin it will simply install for user only and not systemwide.(and an error may be thrown at the end; you can ignore that if you are installing for user only)
+
+## uninstall
+
+no matter the platform, just delete the `shelledit` or `shelledit.exe` binary from `/usr/bin`/ or `C:\bin\`
+
+<img width="1353" height="662" alt="image" src="https://github.com/user-attachments/assets/b32727fe-837e-42d6-8c57-abf1ec4936a1" />
+
+Demo video: https://github.com/user-attachments/assets/c69a9613-b9d9-447e-8203-310cc1debda7
+
+
+
+first release!
 # features:
 ## general
 - a full-fledged IDE
@@ -39,32 +62,7 @@ sudo chmod +x /usr/bin/shelledit
 (or you can do `dit"_dd <next tab> p` . The `"_` is needed here since delete is the same as cut in vim)
 - - - shelledit: `M-t C-x M-l Del<next tab>C-v` - select in tag,cut,select line,delete,paste
 # All shortcuts are in keymap-draft
-# installation
-## gnu+linux
-copy the `shelledit` binary somewhere in PATH and type `shelledit`.
 
-**recommended**: copy it to `/usr/bin`.  that way, you dont have to be in that directory and you can type `shelledit` anywhere like a command
 
-##windows
-
-**Windows support is untested!**
-
-make a folder `C:/bin` (or anywhere else), then type
-```bash
-setx PATH "%PATH%;C:\bin"
-```
-into CMD. If you want to install for all users:
-```bash
-setx /M PATH "%PATH%;C:\bin"
-```
-as CMD administrator.
-
-Then download then paste `shelledit.exe` into `C:\bin` (or whatever folder)
-
-## uninstall
-
-no matter the platform, just delete the `shelledit` or `shelledit.exe` binary from where you put it.
-
-<img width="1353" height="662" alt="image" src="https://github.com/user-attachments/assets/b32727fe-837e-42d6-8c57-abf1ec4936a1" />
-
-Demo video: https://github.com/user-attachments/assets/c69a9613-b9d9-447e-8203-310cc1debda7
+# acknowledgements
+special thanks to @infinitecrafter for testing! without him this would be an unusable buggy mess with billions of edge cases.
