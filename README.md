@@ -58,5 +58,4 @@ no matter the platform, just delete the `shelledit` or `shelledit.exe` binary fr
 
 <img width="1353" height="662" alt="image" src="https://github.com/user-attachments/assets/b32727fe-837e-42d6-8c57-abf1ec4936a1" />
 
-
-
+Demo video: https://github.com/user-attachments/assets/c69a9613-b9d9-447e-8203-310cc1debda7
