@@ -4,7 +4,7 @@ After cloning the repository (or pulling new changes), make sure to initialize/u
 ```
 git submodule update --init --recursive
 ```
-first release! download binaries from https://github.com/itzmetanjim/shelledit/releases/tag/v0.1.0
+first release! download binaries from https://github.com/itzmetanjim/shelledit/releases/tag/v0.1.0n
 # features:
 ## general
 - a full-fledged IDE
