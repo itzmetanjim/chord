@@ -151,7 +151,7 @@ macro_rules! language_ffi {
 }
 
 language_ffi!(
-    tree_sitter_bash,
+/*    tree_sitter_bash,
     tree_sitter_c,
     tree_sitter_c_sharp,
     tree_sitter_cpp,
@@ -171,8 +171,8 @@ language_ffi!(
     tree_sitter_markdown,
     tree_sitter_objc,
     tree_sitter_ocaml,
-    tree_sitter_php,
-    tree_sitter_python,
+    tree_sitter_php,*/
+    tree_sitter_python,/*
     tree_sitter_ruby,
     tree_sitter_rust,
     tree_sitter_scala,
@@ -193,10 +193,10 @@ language_ffi!(
     tree_sitter_elixir,
     tree_sitter_erlang,
     tree_sitter_clojure,
-    tree_sitter_solidity,
+    tree_sitter_solidity,*/
 );
 
-const LANGUAGES: &[LanguageDefinition] = &[
+const LANGUAGES: &[LanguageDefinition] = &[/*
     LanguageDefinition {
         id: "bash",
         extensions: &["sh", "bash", "zsh"],
@@ -322,13 +322,13 @@ const LANGUAGES: &[LanguageDefinition] = &[
         extensions: &["php", "phtml"],
         queries_dir: "tree-sitter-php/queries",
         language_fn: tree_sitter_php,
-    },
+    },*/
     LanguageDefinition {
         id: "python",
         extensions: &["py"],
         queries_dir: "tree-sitter-python/queries",
         language_fn: tree_sitter_python,
-    },
+    },/*
     LanguageDefinition {
         id: "ruby",
         extensions: &["rb"],
@@ -454,7 +454,7 @@ const LANGUAGES: &[LanguageDefinition] = &[
         extensions: &["sol"],
         queries_dir: "tree-sitter-solidity/queries",
         language_fn: tree_sitter_solidity,
-    },
+    },*/
 ];
 
 static LANGUAGE_BY_ID: Lazy<HashMap<&'static str, &'static LanguageDefinition>> = Lazy::new(|| {

@@ -6,7 +6,7 @@ struct Grammar {
     src_dir: &'static str,
 }
 
-const LANGUAGES: &[Grammar] = &[
+const LANGUAGES: &[Grammar] = &[/*
     Grammar { name: "bash", repo: "tree-sitter-bash", src_dir: "tree-sitter-bash/src" },
     Grammar { name: "c", repo: "tree-sitter-c", src_dir: "tree-sitter-c/src" },
     Grammar { name: "c_sharp", repo: "tree-sitter-c-sharp", src_dir: "tree-sitter-c-sharp/src" },
@@ -28,7 +28,7 @@ const LANGUAGES: &[Grammar] = &[
     Grammar { name: "objc", repo: "tree-sitter-objc", src_dir: "tree-sitter-objc/src" },
     Grammar { name: "ocaml", repo: "tree-sitter-ocaml", src_dir: "tree-sitter-ocaml/grammars/ocaml/src" },
     Grammar { name: "php", repo: "tree-sitter-php", src_dir: "tree-sitter-php/php/src" },
-    Grammar { name: "python", repo: "tree-sitter-python", src_dir: "tree-sitter-python/src" },
+    */Grammar { name: "python", repo: "tree-sitter-python", src_dir: "tree-sitter-python/src" },/*
     Grammar { name: "ruby", repo: "tree-sitter-ruby", src_dir: "tree-sitter-ruby/src" },
     Grammar { name: "rust", repo: "tree-sitter-rust", src_dir: "tree-sitter-rust/src" },
     Grammar { name: "scala", repo: "tree-sitter-scala", src_dir: "tree-sitter-scala/src" },
@@ -50,7 +50,7 @@ const LANGUAGES: &[Grammar] = &[
     Grammar { name: "erlang", repo: "tree-sitter-erlang", src_dir: "tree-sitter-erlang/src" },
     Grammar { name: "clojure", repo: "tree-sitter-clojure", src_dir: "tree-sitter-clojure/src" },
     Grammar { name: "solidity", repo: "tree-sitter-solidity", src_dir: "tree-sitter-solidity/src" },
-];
+*/];
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
